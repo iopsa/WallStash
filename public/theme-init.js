@@ -12,4 +12,11 @@
         ? "dark"
         : "light";
   document.documentElement.setAttribute("data-theme", theme);
+  var icon = document.getElementById("favicon");
+  if (icon) {
+    icon.setAttribute(
+      "href",
+      theme === "dark" ? "/favicon-dark.svg" : "/favicon.svg",
+    );
+  }
 })();

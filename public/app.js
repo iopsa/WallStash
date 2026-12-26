@@ -20,6 +20,7 @@
     status: document.getElementById("status"),
     gallery: document.getElementById("gallery"),
     themeToggle: document.getElementById("theme-toggle"),
+    favicon: document.getElementById("favicon"),
     detail: document.getElementById("detail"),
     detailImage: document.getElementById("detail-image"),
     detailCategory: document.getElementById("detail-category"),
@@ -308,12 +309,28 @@
     render();
   });
 
+  function syncThemeUi(theme) {
+    els.themeToggle.setAttribute(
+      "aria-pressed",
+      theme === "dark" ? "true" : "false",
+    );
+    if (els.favicon) {
+      els.favicon.setAttribute(
+        "href",
+        theme === "dark" ? "/favicon-dark.svg" : "/favicon.svg",
+      );
+    }
+  }
+
+  syncThemeUi(document.documentElement.getAttribute("data-theme"));
+
   els.themeToggle.addEventListener("click", function () {
     var next =
       document.documentElement.getAttribute("data-theme") === "dark"
         ? "light"
         : "dark";
     document.documentElement.setAttribute("data-theme", next);
+    syncThemeUi(next);
     try {
       window.localStorage.setItem("wallstash-theme", next);
     } catch (e) {
