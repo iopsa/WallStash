@@ -17,6 +17,11 @@
 //
 // Local file names are preserved in Drive and on download; the slot is
 // recorded separately by the Worker.
+//
+// A new group needs --desktop-1, --desktop-2 and --mobile. For a group
+// that already exists any subset of empty slots may be uploaded, e.g. a
+// single replacement part after scripts/delete.mjs removed the old one;
+// the API enforces both rules.
 
 import { open, stat } from "node:fs/promises";
 import { basename, extname } from "node:path";
@@ -31,14 +36,15 @@ const MIME_BY_EXT = {
   ".avif": "image/avif",
 };
 const SLOTS = ["desktop-1", "desktop-2", "desktop-3", "mobile"];
-const REQUIRED = ["desktop-1", "desktop-2", "mobile"];
 
 function usage(message) {
   if (message) console.error(`Error: ${message}\n`);
   console.error(
     "Usage: WALLSTASH_ADMIN_PASSWORD=… node scripts/upload.mjs --url <site> " +
-      '--group "<name>" [--category "<name>"] --desktop-1 <file> ' +
-      "--desktop-2 <file> [--desktop-3 <file>] --mobile <file>",
+      '--group "<name>" [--category "<name>"] [--desktop-1 <file>] ' +
+      "[--desktop-2 <file>] [--desktop-3 <file>] [--mobile <file>]\n" +
+      "  (new group: desktop-1, desktop-2 and mobile required; " +
+      "existing group: any empty slots)",
   );
   process.exit(2);
 }
@@ -152,8 +158,8 @@ async function main() {
   const baseUrl = args.url || process.env.WALLSTASH_URL;
   if (!baseUrl) usage("--url is required (or set WALLSTASH_URL)");
   if (!args.group) usage("--group is required");
-  for (const slot of REQUIRED) {
-    if (!args[slot]) usage(`--${slot} is required`);
+  if (!SLOTS.some((slot) => args[slot])) {
+    usage("at least one slot file is required (--desktop-1/2/3 or --mobile)");
   }
 
   const files = [];

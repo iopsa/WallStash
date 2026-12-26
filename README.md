@@ -18,8 +18,9 @@ Google Drive — no image files in the repo, no database, no server to run.
   upload API below; the site picks it up on the next index refresh, no
   redeploy needed.
 
-There is deliberately **no upload UI** on the public site — no button, no
-login form. Uploads go through a small CLI (`scripts/upload.mjs`) that talks
+There is deliberately **no upload or delete UI** on the public site — no
+button, no login form. Uploads and deletes go through small CLIs
+(`scripts/upload.mjs`, `scripts/delete.mjs`) that talk
 to an admin API locked by the `ADMIN_PASSWORD` secret. The Worker only
 creates the folders and Drive resumable-upload sessions; file bytes travel
 from the CLI straight to Google and never pass through the Worker, so Worker
@@ -127,8 +128,11 @@ WALLSTASH_ADMIN_PASSWORD='your-admin-password' node scripts/upload.mjs \
   --mobile "Sol - Saturn Mobile.jpg"
 ```
 
-- `--category` and `--desktop-3` are optional; Desktop Part 1, Desktop
-  Part 2 and Mobile are required (2–3 desktop parts + 1 mobile per group).
+- `--category` and `--desktop-3` are optional. A **new** group requires
+  Desktop Part 1, Desktop Part 2 and Mobile (2–3 desktop parts + 1 mobile
+  per group). For a group that **already exists**, any subset of its empty
+  slots may be uploaded — for example a single replacement part after
+  deleting the old one (see below).
 - JPEG, PNG, WebP and AVIF up to 50 MB per file. The local file's name is
   kept as-is in Drive and on download (basename only; the extension must
   match the image type).
@@ -140,6 +144,38 @@ WALLSTASH_ADMIN_PASSWORD='your-admin-password' node scripts/upload.mjs \
   refuses with `409 slot_exists` instead of overwriting. Uploading straight
   to Drive by hand still works too.
 
+## Deleting
+
+Deletes are CLI-only too, locked by the same admin password from the
+environment. `--confirm` must repeat the group name exactly or the CLI
+refuses to run. Deleting moves the target to the **Google Drive Trash** —
+nothing is permanently deleted, and it can be restored from Drive.
+
+Delete a whole group (omit `--category` to search every category; if the
+name exists in more than one, the API answers `409 ambiguous_group` and
+deletes nothing):
+
+```sh
+WALLSTASH_ADMIN_PASSWORD=... node scripts/delete.mjs \
+  --url https://wallstash.example.workers.dev \
+  --group "Saturn Kronos" --category Space \
+  --confirm "Saturn Kronos"
+```
+
+Delete a single part, then upload a replacement into the freed slot:
+
+```sh
+WALLSTASH_ADMIN_PASSWORD=... node scripts/delete.mjs \
+  --url https://wallstash.example.workers.dev \
+  --group "Saturn Kronos" --category Space \
+  --slot desktop-1 --confirm "Saturn Kronos"
+
+WALLSTASH_ADMIN_PASSWORD=... node scripts/upload.mjs \
+  --url https://wallstash.example.workers.dev \
+  --group "Saturn Kronos" --category Space \
+  --desktop-1 "Sol - Saturn Left.jpg"
+```
+
 ## API
 
 | Endpoint | Description |
@@ -150,3 +186,5 @@ WALLSTASH_ADMIN_PASSWORD='your-admin-password' node scripts/upload.mjs \
 | `GET /api/download/<fileId>` | Original file as an attachment |
 | `POST /api/admin/uploads/init` | Admin only (`X-Admin-Password` header): create folders + Drive upload sessions |
 | `POST /api/admin/uploads/complete` | Admin only: refresh the cached index after uploading |
+| `POST /api/admin/groups/delete` | Admin only: trash a whole group (`groupName`, optional `category`, `confirmName`) |
+| `POST /api/admin/parts/delete` | Admin only: trash one part (`groupName`, optional `category`, `slot`, `confirmName`) |

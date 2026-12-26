@@ -32,6 +32,7 @@ function mockDrive(seed = {}) {
   );
   const sessions = [];
   const created = [];
+  const trashed = [];
   let counter = 0;
   let listCalls = 0;
 
@@ -62,6 +63,19 @@ function mockDrive(seed = {}) {
       children.set(folder.id, []);
       return Response.json({ id: folder.id, name: body.name });
     }
+    const fileMatch = u.pathname.match(/^\/drive\/v3\/files\/(.+)$/);
+    if (fileMatch && (options.method || "GET") === "PATCH") {
+      const id = decodeURIComponent(fileMatch[1]);
+      const body = JSON.parse(options.body);
+      trashed.push({ id, body });
+      if (body.trashed) {
+        for (const [parent, files] of children) {
+          children.set(parent, files.filter((f) => f.id !== id));
+        }
+        children.delete(id);
+      }
+      return Response.json({ id, trashed: Boolean(body.trashed) });
+    }
     if (u.pathname === "/drive/v3/files") {
       listCalls += 1;
       const q = u.searchParams.get("q") || "";
@@ -81,6 +95,7 @@ function mockDrive(seed = {}) {
     fetchImpl,
     sessions,
     created,
+    trashed,
     children,
     get listCalls() {
       return listCalls;
@@ -376,4 +391,360 @@ test("complete invalidates the cached index", async () => {
 
   await handleRequest(new Request("https://wallstash.example/api/wallpapers"), ENV, deps);
   assert.ok(drive.listCalls > callsAfterFirst);
+});
+
+// --- Delete + replacement upload -------------------------------------------
+
+function seededGroupDrive() {
+  return mockDrive({
+    rootFolderId123: [driveFile("categorySpace01", "Space", FOLDER)],
+    categorySpace01: [driveFile("groupSaturn0001", "Saturn Kronos", FOLDER)],
+    groupSaturn0001: [
+      driveFile("imgLeft00000001", "Sol - Saturn Left.jpg", "image/jpeg", {
+        appProperties: { wallstashSlot: "desktop-1" },
+      }),
+      driveFile("imgCenter000001", "Sol - Saturn Center.jpg", "image/jpeg", {
+        appProperties: { wallstashSlot: "desktop-2" },
+      }),
+      driveFile("imgMobile000001", "Sol - Saturn Mobile.jpg", "image/jpeg", {
+        appProperties: { wallstashSlot: "mobile" },
+        imageMediaMetadata: { width: 921, height: 2048 },
+      }),
+    ],
+  });
+}
+
+test("delete endpoints reject missing and wrong passwords", async () => {
+  _clearCaches();
+  const drive = seededGroupDrive();
+  for (const path of ["/api/admin/groups/delete", "/api/admin/parts/delete"]) {
+    for (const password of [null, "wrong password"]) {
+      const res = await handleRequest(
+        adminReq(
+          path,
+          {
+            groupName: "Saturn Kronos",
+            category: "Space",
+            slot: "desktop-1",
+            confirmName: "Saturn Kronos",
+          },
+          password,
+        ),
+        ENV,
+        { fetch: drive.fetchImpl, ...DEPS },
+      );
+      assert.equal(res.status, 401, path);
+      assert.deepEqual(await res.json(), { error: "unauthorized" });
+    }
+  }
+  assert.equal(drive.trashed.length, 0);
+});
+
+test("delete refuses a confirmName that does not match exactly", async () => {
+  _clearCaches();
+  const drive = seededGroupDrive();
+  for (const [path, extra] of [
+    ["/api/admin/groups/delete", {}],
+    ["/api/admin/parts/delete", { slot: "desktop-1" }],
+  ]) {
+    const res = await handleRequest(
+      adminReq(
+        path,
+        {
+          groupName: "Saturn Kronos",
+          category: "Space",
+          confirmName: "Saturn",
+          ...extra,
+        },
+        ENV.ADMIN_PASSWORD,
+      ),
+      ENV,
+      { fetch: drive.fetchImpl, ...DEPS },
+    );
+    assert.equal(res.status, 400, path);
+  }
+  assert.equal(drive.trashed.length, 0);
+});
+
+test("group delete trashes the group folder and invalidates the index", async () => {
+  _clearCaches();
+  const drive = seededGroupDrive();
+  const deps = { fetch: drive.fetchImpl, ...DEPS };
+
+  const first = await handleRequest(
+    new Request("https://wallstash.example/api/wallpapers"),
+    ENV,
+    deps,
+  );
+  assert.equal((await first.json()).groups.length, 1);
+  const callsAfterFirst = drive.listCalls;
+
+  const res = await handleRequest(
+    adminReq(
+      "/api/admin/groups/delete",
+      { groupName: "Saturn Kronos", category: "Space", confirmName: "Saturn Kronos" },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    deps,
+  );
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), {
+    ok: true,
+    trashed: true,
+    group: { name: "Saturn Kronos", category: "Space" },
+  });
+  assert.deepEqual(drive.trashed, [
+    { id: "groupSaturn0001", body: { trashed: true } },
+  ]);
+
+  // The cached index was invalidated: the next read rescans and the
+  // group is gone from the gallery.
+  const after = await handleRequest(
+    new Request("https://wallstash.example/api/wallpapers"),
+    ENV,
+    deps,
+  );
+  assert.ok(drive.listCalls > callsAfterFirst);
+  assert.deepEqual((await after.json()).groups, []);
+});
+
+test("group delete finds root-level groups as General", async () => {
+  _clearCaches();
+  const drive = mockDrive({
+    rootFolderId123: [driveFile("groupLoose00001", "Loose Ends", FOLDER)],
+    groupLoose00001: [driveFile("imgWide00000001", "desktop-1.jpg", "image/jpeg")],
+  });
+  const res = await handleRequest(
+    adminReq(
+      "/api/admin/groups/delete",
+      { groupName: "Loose Ends", confirmName: "Loose Ends" },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    { fetch: drive.fetchImpl, ...DEPS },
+  );
+  assert.equal(res.status, 200);
+  assert.deepEqual((await res.json()).group, {
+    name: "Loose Ends",
+    category: "General",
+  });
+  assert.deepEqual(drive.trashed.map((t) => t.id), ["groupLoose00001"]);
+});
+
+test("group delete returns 404 when the group does not exist", async () => {
+  _clearCaches();
+  const drive = seededGroupDrive();
+  const res = await handleRequest(
+    adminReq(
+      "/api/admin/groups/delete",
+      { groupName: "Nope", confirmName: "Nope" },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    { fetch: drive.fetchImpl, ...DEPS },
+  );
+  assert.equal(res.status, 404);
+  assert.deepEqual(await res.json(), { error: "group_not_found" });
+  assert.equal(drive.trashed.length, 0);
+});
+
+test("group delete returns 409 when the name is ambiguous", async () => {
+  _clearCaches();
+  const drive = mockDrive({
+    rootFolderId123: [
+      driveFile("categorySpace01", "Space", FOLDER),
+      driveFile("categoryNature1", "Nature", FOLDER),
+    ],
+    categorySpace01: [driveFile("groupTwin000001", "Twin Peaks", FOLDER)],
+    categoryNature1: [driveFile("groupTwin000002", "Twin Peaks", FOLDER)],
+    groupTwin000001: [driveFile("imgTwin00000001", "a.jpg", "image/jpeg")],
+    groupTwin000002: [driveFile("imgTwin00000002", "b.jpg", "image/jpeg")],
+  });
+  const deps = { fetch: drive.fetchImpl, ...DEPS };
+  const res = await handleRequest(
+    adminReq(
+      "/api/admin/groups/delete",
+      { groupName: "Twin Peaks", confirmName: "Twin Peaks" },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    deps,
+  );
+  assert.equal(res.status, 409);
+  const data = await res.json();
+  assert.equal(data.error, "ambiguous_group");
+  assert.deepEqual(data.categories.sort(), ["Nature", "Space"]);
+  assert.equal(drive.trashed.length, 0);
+
+  // Naming the category disambiguates.
+  const ok = await handleRequest(
+    adminReq(
+      "/api/admin/groups/delete",
+      { groupName: "Twin Peaks", category: "Nature", confirmName: "Twin Peaks" },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    deps,
+  );
+  assert.equal(ok.status, 200);
+  assert.deepEqual(drive.trashed.map((t) => t.id), ["groupTwin000002"]);
+});
+
+test("part delete trashes only that slot's file", async () => {
+  _clearCaches();
+  const drive = seededGroupDrive();
+  const res = await handleRequest(
+    adminReq(
+      "/api/admin/parts/delete",
+      {
+        groupName: "Saturn Kronos",
+        category: "Space",
+        slot: "desktop-1",
+        confirmName: "Saturn Kronos",
+      },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    { fetch: drive.fetchImpl, ...DEPS },
+  );
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), {
+    ok: true,
+    trashed: true,
+    group: { name: "Saturn Kronos", category: "Space" },
+    part: { slot: "desktop-1", name: "Sol - Saturn Left.jpg" },
+  });
+  assert.deepEqual(drive.trashed, [
+    { id: "imgLeft00000001", body: { trashed: true } },
+  ]);
+  assert.deepEqual(
+    drive.children.get("groupSaturn0001").map((f) => f.id).sort(),
+    ["imgCenter000001", "imgMobile000001"],
+  );
+});
+
+test("part delete returns 404 for an empty slot and 400 for a bad slot", async () => {
+  _clearCaches();
+  const drive = seededGroupDrive();
+  const deps = { fetch: drive.fetchImpl, ...DEPS };
+  const missing = await handleRequest(
+    adminReq(
+      "/api/admin/parts/delete",
+      {
+        groupName: "Saturn Kronos",
+        category: "Space",
+        slot: "desktop-3",
+        confirmName: "Saturn Kronos",
+      },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    deps,
+  );
+  assert.equal(missing.status, 404);
+  assert.deepEqual(await missing.json(), { error: "part_not_found" });
+
+  const bad = await handleRequest(
+    adminReq(
+      "/api/admin/parts/delete",
+      {
+        groupName: "Saturn Kronos",
+        category: "Space",
+        slot: "desktop-9",
+        confirmName: "Saturn Kronos",
+      },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    deps,
+  );
+  assert.equal(bad.status, 400);
+  assert.equal(drive.trashed.length, 0);
+});
+
+test("init accepts a subset upload into an existing group", async () => {
+  _clearCaches();
+  const drive = seededGroupDrive();
+  const res = await handleRequest(
+    adminReq(
+      "/api/admin/uploads/init",
+      {
+        groupName: "Saturn Kronos",
+        category: "Space",
+        files: [
+          {
+            slot: "desktop-3",
+            name: "Sol - Saturn Right.jpg",
+            mimeType: "image/jpeg",
+            size: 1000,
+          },
+        ],
+      },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    { fetch: drive.fetchImpl, ...DEPS },
+  );
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.uploads.length, 1);
+  assert.equal(data.uploads[0].slot, "desktop-3");
+  assert.equal(drive.created.length, 0);
+  assert.deepEqual(drive.sessions[0].body.parents, ["groupSaturn0001"]);
+});
+
+test("init rejects a subset upload for a brand-new group", async () => {
+  _clearCaches();
+  const drive = mockDrive({ rootFolderId123: [] });
+  const res = await handleRequest(
+    adminReq(
+      "/api/admin/uploads/init",
+      {
+        groupName: "Brand New",
+        category: "Space",
+        files: [
+          { slot: "desktop-1", name: "a.jpg", mimeType: "image/jpeg", size: 1000 },
+        ],
+      },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    { fetch: drive.fetchImpl, ...DEPS },
+  );
+  assert.equal(res.status, 400);
+  const data = await res.json();
+  assert.equal(data.error, "missing_required_slots");
+  assert.deepEqual(data.slots, ["desktop-2", "mobile"]);
+  // Nothing was created for the rejected group.
+  assert.equal(drive.created.length, 0);
+  assert.equal(drive.sessions.length, 0);
+});
+
+test("init still refuses a filled slot on a subset upload", async () => {
+  _clearCaches();
+  const drive = seededGroupDrive();
+  const res = await handleRequest(
+    adminReq(
+      "/api/admin/uploads/init",
+      {
+        groupName: "Saturn Kronos",
+        category: "Space",
+        files: [
+          {
+            slot: "desktop-1",
+            name: "Sol - Saturn Left v2.jpg",
+            mimeType: "image/jpeg",
+            size: 1000,
+          },
+        ],
+      },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    { fetch: drive.fetchImpl, ...DEPS },
+  );
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).error, "slot_exists");
+  assert.equal(drive.sessions.length, 0);
 });

@@ -352,7 +352,7 @@ async function serveDownload(fileId, env, fetchImpl, headOnly) {
   return new Response(upstream.body, { status: 200, headers });
 }
 
-// --- Admin upload API -------------------------------------------------------
+// --- Admin upload/delete API ------------------------------------------------
 // There is deliberately no upload UI. Uploads go through this password-locked
 // API (see scripts/upload.mjs): the Worker only creates folders and Drive
 // resumable-upload sessions; file bytes travel from the client straight to
@@ -430,8 +430,8 @@ function validateUploadInit(body) {
     category = cleanName(body.category, 50);
     if (!category) return { error: "invalid category" };
   }
-  if (!Array.isArray(body.files) || body.files.length < 3 || body.files.length > 4) {
-    return { error: "files must contain 3 or 4 entries" };
+  if (!Array.isArray(body.files) || body.files.length < 1 || body.files.length > 4) {
+    return { error: "files must contain 1 to 4 entries" };
   }
   const seen = new Set();
   const seenNames = new Set();
@@ -454,9 +454,6 @@ function validateUploadInit(body) {
       return { error: `invalid size for ${slot}` };
     }
     files.push({ slot, name: fileName, mimeType, size });
-  }
-  for (const slot of REQUIRED_SLOTS) {
-    if (!seen.has(slot)) return { error: `missing required slot: ${slot}` };
   }
   return { groupName, category, files };
 }
@@ -550,10 +547,38 @@ async function handleUploadInit(request, env, fetchImpl) {
 
   const token = await getAccessToken(env, fetchImpl);
   let parentId = env.ROOT_FOLDER_ID;
+  let categoryFolder = null;
   if (category) {
-    parentId = (await ensureFolder(parentId, category, token, fetchImpl)).id;
+    categoryFolder = await findFolder(parentId, category, token, fetchImpl);
+    if (categoryFolder) parentId = categoryFolder.id;
   }
-  const group = await ensureFolder(parentId, groupName, token, fetchImpl);
+  // Look the group up before creating anything: a brand-new group must
+  // arrive complete (desktop-1 + desktop-2 + mobile), while an existing
+  // group may receive any subset of its still-empty slots, e.g. a
+  // replacement part after deleting the old one.
+  let group = category && !categoryFolder
+    ? null
+    : await findFolder(parentId, groupName, token, fetchImpl);
+  if (!group) {
+    const provided = new Set(files.map((f) => f.slot));
+    const missing = REQUIRED_SLOTS.filter((slot) => !provided.has(slot));
+    if (missing.length > 0) {
+      return json(
+        {
+          error: "missing_required_slots",
+          slots: missing,
+          message:
+            "a new group requires desktop-1, desktop-2 and mobile; " +
+            `missing: ${missing.join(", ")}`,
+        },
+        400,
+      );
+    }
+    if (category && !categoryFolder) {
+      parentId = (await createFolder(parentId, category, token, fetchImpl)).id;
+    }
+    group = await createFolder(parentId, groupName, token, fetchImpl);
+  }
 
   // Refuse to overwrite a slot that is already filled in this group.
   const children = await listChildren(group.id, token, fetchImpl);
@@ -581,7 +606,7 @@ async function handleUploadInit(request, env, fetchImpl) {
   });
 }
 
-async function handleUploadComplete(request) {
+async function invalidateIndex(request) {
   indexCache = null;
   try {
     const cache = globalThis.caches?.default;
@@ -591,7 +616,165 @@ async function handleUploadComplete(request) {
   } catch {
     // Cache API is best-effort; the in-memory index is already cleared.
   }
+}
+
+async function handleUploadComplete(request) {
+  await invalidateIndex(request);
   return json({ ok: true });
+}
+
+// --- Admin delete API -------------------------------------------------------
+// Same password lock as uploads, no delete UI. Deleting moves the group
+// folder (or a single part file) to the Google Drive Trash, never a
+// permanent delete, so mistakes can be undone from Drive.
+
+function validateDelete(body, needsSlot) {
+  if (!body || typeof body !== "object") return { error: "invalid body" };
+  const groupName = cleanName(body.groupName, 80);
+  if (!groupName) return { error: "invalid groupName" };
+  if (body.confirmName !== groupName) {
+    return { error: "confirmName must exactly match groupName" };
+  }
+  let category = null;
+  if (body.category != null && String(body.category).trim() !== "") {
+    category = cleanName(body.category, 50);
+    if (!category) return { error: "invalid category" };
+  }
+  let slot = null;
+  if (needsSlot) {
+    if (!UPLOAD_SLOTS.includes(body.slot)) {
+      return { error: `invalid slot: ${body.slot}` };
+    }
+    slot = body.slot;
+  }
+  return { groupName, category, slot };
+}
+
+function isImage(file) {
+  return typeof file.mimeType === "string" && file.mimeType.startsWith("image/");
+}
+
+// Fresh (uncached) scan for delete targets. Supports root/<group>
+// (category "General") and root/<category>/<group>. Group names match
+// exactly; a given category must match exactly too, otherwise every
+// category is searched and duplicates surface as ambiguity.
+async function locateGroups(env, fetchImpl, groupName, category) {
+  const token = await getAccessToken(env, fetchImpl);
+  const candidates = [];
+  const rootChildren = await listChildren(env.ROOT_FOLDER_ID, token, fetchImpl);
+  const topFolders = rootChildren.filter((f) => f.mimeType === FOLDER_MIME);
+  for (const folder of topFolders) {
+    const children = await listChildren(folder.id, token, fetchImpl);
+    const images = children.filter(isImage);
+    const subfolders = children.filter((f) => f.mimeType === FOLDER_MIME);
+    if (
+      folder.name === groupName &&
+      (!category || category === "General") &&
+      (images.length > 0 || subfolders.length === 0)
+    ) {
+      candidates.push({
+        id: folder.id,
+        name: folder.name,
+        category: "General",
+        images,
+      });
+    }
+    for (const sub of subfolders) {
+      if (sub.name !== groupName) continue;
+      if (category && category !== folder.name) continue;
+      const subChildren = await listChildren(sub.id, token, fetchImpl);
+      candidates.push({
+        id: sub.id,
+        name: sub.name,
+        category: folder.name,
+        images: subChildren.filter(isImage),
+      });
+    }
+  }
+  return { token, candidates };
+}
+
+async function trashDriveFile(fileId, token, fetchImpl) {
+  const res = await fetchImpl(
+    `${DRIVE_API}/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`,
+    {
+      method: "PATCH",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ trashed: true }),
+    },
+  );
+  if (!res.ok) throw new Error("drive trash failed");
+}
+
+async function handleDelete(request, env, fetchImpl, needsSlot) {
+  const length = Number(request.headers.get("content-length")) || 0;
+  if (length > 64 * 1024) return json({ error: "invalid_request" }, 413);
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "invalid_request", message: "invalid JSON" }, 400);
+  }
+  const validated = validateDelete(body, needsSlot);
+  if (validated.error) {
+    return json({ error: "invalid_request", message: validated.error }, 400);
+  }
+  const { groupName, category, slot } = validated;
+
+  const { token, candidates } = await locateGroups(
+    env,
+    fetchImpl,
+    groupName,
+    category,
+  );
+  if (candidates.length === 0) return json({ error: "group_not_found" }, 404);
+  if (candidates.length > 1) {
+    return json(
+      {
+        error: "ambiguous_group",
+        message: "more than one group matches; specify --category",
+        categories: candidates.map((c) => c.category),
+      },
+      409,
+    );
+  }
+  const group = candidates[0];
+
+  if (!needsSlot) {
+    await trashDriveFile(group.id, token, fetchImpl);
+    await invalidateIndex(request);
+    return json({
+      ok: true,
+      trashed: true,
+      group: { name: group.name, category: group.category },
+    });
+  }
+
+  const matches = classifyParts(group.images).filter(
+    (p) => (p.kind === "mobile" ? "mobile" : `desktop-${p.index}`) === slot,
+  );
+  if (matches.length === 0) return json({ error: "part_not_found" }, 404);
+  if (matches.length > 1) {
+    return json(
+      {
+        error: "ambiguous_part",
+        message: "more than one file fills this slot; delete by hand in Drive",
+      },
+      409,
+    );
+  }
+  const part = matches[0];
+  await trashDriveFile(part.id, token, fetchImpl);
+  await invalidateIndex(request);
+  return json({
+    ok: true,
+    trashed: true,
+    group: { name: group.name, category: group.category },
+    part: { slot, name: part.name },
+  });
 }
 
 export async function handleRequest(request, env, deps = {}) {
@@ -609,7 +792,9 @@ export async function handleRequest(request, env, deps = {}) {
   if (pathname.startsWith("/api/admin/")) {
     if (
       pathname !== "/api/admin/uploads/init" &&
-      pathname !== "/api/admin/uploads/complete"
+      pathname !== "/api/admin/uploads/complete" &&
+      pathname !== "/api/admin/groups/delete" &&
+      pathname !== "/api/admin/parts/delete"
     ) {
       return json({ error: "not_found" }, 404);
     }
@@ -622,6 +807,12 @@ export async function handleRequest(request, env, deps = {}) {
       if (!isConfigured(env)) return json({ error: "not_configured" }, 503);
       if (pathname === "/api/admin/uploads/init") {
         return await handleUploadInit(request, env, fetchImpl);
+      }
+      if (pathname === "/api/admin/groups/delete") {
+        return await handleDelete(request, env, fetchImpl, false);
+      }
+      if (pathname === "/api/admin/parts/delete") {
+        return await handleDelete(request, env, fetchImpl, true);
       }
       return await handleUploadComplete(request);
     } catch {
