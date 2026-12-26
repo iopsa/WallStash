@@ -14,8 +14,14 @@
 //     --group "Saturn Kronos" --category Space \
 //     --confirm "Saturn Kronos"
 //
-//   # Delete one part (slot) of a group, e.g. before uploading a
-//   # replacement with scripts/upload.mjs:
+//   # Delete one icon from an Icon collection, by file name:
+//   WALLSTASH_ADMIN_PASSWORD='…' node scripts/delete.mjs \
+//     --url https://wallstash.example.workers.dev \
+//     --group "App Icons" --category Icon \
+//     --file "settings.svg" --confirm "App Icons"
+//
+//   # Delete one part (slot) of a wallpaper group, e.g. before uploading
+//   # a replacement with scripts/upload.mjs:
 //   WALLSTASH_ADMIN_PASSWORD=... node scripts/delete.mjs \
 //     --url https://wallstash.example.workers.dev \
 //     --group "Saturn Kronos" --category Space \
@@ -31,9 +37,9 @@ function usage(message) {
   console.error(
     "Usage: WALLSTASH_ADMIN_PASSWORD=... node scripts/delete.mjs " +
       "--url <site> --group \"<name>\" [--category \"<name>\"] " +
-      "[--slot desktop-1|desktop-2|desktop-3|mobile] " +
+      "[--slot desktop-1|desktop-2|desktop-3|mobile | --file \"<file name>\"] " +
       "--confirm \"<name>\"\n" +
-      "  (without --slot the whole group is trashed; --confirm must " +
+      "  (without --slot/--file the whole group is trashed; --confirm must " +
       "exactly repeat --group)",
   );
   process.exit(2);
@@ -87,6 +93,9 @@ async function main() {
   if (args.slot && !SLOTS.includes(args.slot)) {
     usage(`--slot must be one of: ${SLOTS.join(", ")}`);
   }
+  if (args.slot && args.file) {
+    usage("use either --slot or --file, not both");
+  }
   const password = process.env.WALLSTASH_ADMIN_PASSWORD;
   if (!password) usage("WALLSTASH_ADMIN_PASSWORD is not set");
   const baseUrl = args.url || process.env.WALLSTASH_URL;
@@ -97,13 +106,16 @@ async function main() {
     category: args.category || "",
     confirmName: args.confirm,
   };
-  if (args.slot) {
+  if (args.slot || args.file) {
     const data = await adminPost(baseUrl, password, "/api/admin/parts/delete", {
       ...body,
-      slot: args.slot,
+      ...(args.slot ? { slot: args.slot } : { fileName: args.file }),
     });
+    const what = data.part.slot
+      ? `${data.part.slot} "${data.part.name}"`
+      : `"${data.part.name}"`;
     console.log(
-      `Trashed ${data.part.slot} "${data.part.name}" from group ` +
+      `Trashed ${what} from group ` +
         `"${data.group.name}" (${data.group.category}). ` +
         "It can be restored from the Google Drive Trash.",
     );

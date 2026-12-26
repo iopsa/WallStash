@@ -258,3 +258,72 @@ test("non-GET methods are rejected", async () => {
   });
   assert.equal(res.status, 405);
 });
+
+test("scan returns icon collections with every file sorted by name", async () => {
+  _clearCaches();
+  const tree = {
+    rootFolderId123: [
+      file("categoryIcon001", "icon", FOLDER),
+      file("categorySpace01", "Space", FOLDER),
+    ],
+    categoryIcon001: [file("groupIcons00001", "App Icons", FOLDER)],
+    groupIcons00001: [
+      file("iconSettings001", "settings.svg", "image/svg+xml", {
+        thumbnailLink: null,
+        imageMediaMetadata: undefined,
+      }),
+      file("iconHome0000001", "home.png", "image/png", {
+        imageMediaMetadata: { width: 512, height: 512 },
+      }),
+      file("iconCamera00001", "camera.jpg", "image/jpeg"),
+      file("iconMail0000001", "mail.webp", "image/webp"),
+      file("iconNotes000001", "notes.txt", "text/plain"),
+    ],
+    categorySpace01: [file("groupSaturn0001", "Saturn Kronos", FOLDER)],
+    groupSaturn0001: [
+      file("imgSaturnLeft01", "Sol - Saturn Left.jpg", "image/jpeg", {
+        appProperties: { wallstashSlot: "desktop-1" },
+      }),
+    ],
+  };
+  const res = await handleRequest(req("/api/wallpapers"), ENV, {
+    fetch: mockFetch([], tree),
+  });
+  assert.equal(res.status, 200);
+  const { groups } = await res.json();
+  const icons = groups.find((g) => g.name === "App Icons");
+  assert.equal(icons.category, "Icon");
+  assert.equal(icons.type, "icon");
+  assert.deepEqual(
+    icons.parts.map((p) => [p.kind, p.label, p.name]),
+    [
+      ["icon", "camera", "camera.jpg"],
+      ["icon", "home", "home.png"],
+      ["icon", "mail", "mail.webp"],
+      ["icon", "settings", "settings.svg"],
+    ],
+  );
+  const wallpaper = groups.find((g) => g.name === "Saturn Kronos");
+  assert.equal(wallpaper.type, "wallpaper");
+
+  // SVG without a Drive thumbnail is served as the file itself, with a
+  // sandbox CSP so opening it directly cannot run script in this origin.
+  const thumb = await handleRequest(req("/api/thumb/iconSettings001"), ENV, {
+    fetch: mockFetch([], tree),
+  });
+  assert.equal(thumb.status, 200);
+  assert.equal(thumb.headers.get("content-type"), "image/svg+xml");
+  assert.equal(
+    thumb.headers.get("content-security-policy"),
+    "default-src 'none'; sandbox",
+  );
+  assert.equal(thumb.headers.get("x-content-type-options"), "nosniff");
+
+  // Download stays an attachment with the original name.
+  const dl = await handleRequest(req("/api/download/iconSettings001"), ENV, {
+    fetch: mockFetch([], tree),
+  });
+  assert.equal(dl.status, 200);
+  assert.match(dl.headers.get("content-disposition"), /attachment/);
+  assert.match(dl.headers.get("content-disposition"), /settings\.svg/);
+});

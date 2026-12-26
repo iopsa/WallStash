@@ -10,6 +10,7 @@
     favorites: loadFavorites(),
     currentGroup: null,
     currentPart: null,
+    iconQuery: "",
   };
 
   var els = {
@@ -22,6 +23,10 @@
     themeToggle: document.getElementById("theme-toggle"),
     favicon: document.getElementById("favicon"),
     detail: document.getElementById("detail"),
+    detailPanel: document.getElementById("detail-panel"),
+    detailIconTools: document.getElementById("detail-icon-tools"),
+    detailIconSearch: document.getElementById("detail-icon-search"),
+    detailIconCount: document.getElementById("detail-icon-count"),
     detailImage: document.getElementById("detail-image"),
     detailCategory: document.getElementById("detail-category"),
     detailTitle: document.getElementById("detail-title"),
@@ -75,7 +80,17 @@
     return group.parts.filter(function (p) { return p.kind === "mobile"; }).length;
   }
 
+  function isIconGroup(group) {
+    return (
+      group.type === "icon" ||
+      String(group.category || "").toLowerCase() === "icon"
+    );
+  }
+
   function badgeText(group) {
+    if (isIconGroup(group)) {
+      return group.parts.length + (group.parts.length === 1 ? " Icon" : " Icons");
+    }
     var parts = [];
     var d = desktopCount(group);
     var m = mobileCount(group);
@@ -85,6 +100,7 @@
   }
 
   function coverPart(group) {
+    if (isIconGroup(group)) return group.parts[0];
     return (
       group.parts.find(function (p) { return p.kind === "desktop"; }) ||
       group.parts[0]
@@ -104,11 +120,21 @@
       ) {
         return false;
       }
-      if (state.desktop !== "all" && desktopCount(group) !== Number(state.desktop)) {
-        return false;
+      if (state.desktop !== "all") {
+        // Icon collections only appear under "All groups" for this filter.
+        if (isIconGroup(group)) return false;
+        if (desktopCount(group) !== Number(state.desktop)) return false;
       }
       if (query) {
-        var haystack = (group.name + " " + group.category).toLowerCase();
+        var haystack = (
+          group.name +
+          " " +
+          group.category +
+          " " +
+          group.parts
+            .map(function (p) { return p.name + " " + p.label; })
+            .join(" ")
+        ).toLowerCase();
         if (haystack.indexOf(query) === -1) return false;
       }
       return true;
@@ -156,10 +182,11 @@
     els.gallery.innerHTML = list
       .map(function (group) {
         var cover = coverPart(group);
+        var iconGroup = isIconGroup(group);
         var favorite = state.favorites.has(group.id);
         return (
           '<article class="card" data-group="' + escapeHtml(group.id) + '" tabindex="0" role="button" aria-label="' + escapeHtml(group.name) + '">' +
-          '<div class="card-media">' +
+          '<div class="card-media' + (iconGroup ? " is-icon" : "") + '">' +
           '<img src="/api/thumb/' + encodeURIComponent(cover.id) + '" alt="' + escapeHtml(group.name) + '" loading="lazy">' +
           '<span class="card-badge">' + escapeHtml(badgeText(group)) + "</span>" +
           '<button type="button" class="card-favorite' + (favorite ? " is-favorite" : "") +
@@ -193,25 +220,80 @@
     });
   }
 
+  function renderDetailParts() {
+    var group = state.currentGroup;
+    if (!group) return;
+    if (!isIconGroup(group)) {
+      els.detailParts.className = "part-list";
+      els.detailParts.innerHTML = group.parts
+        .map(function (part) {
+          return (
+            '<button type="button" class="part' +
+            (state.currentPart && state.currentPart.id === part.id
+              ? " is-active"
+              : "") +
+            '" data-part="' + escapeHtml(part.id) + '">' +
+            "<span>" + escapeHtml(part.label) + "</span>" +
+            "<small>" + escapeHtml(partMeta(part)) + "</small></button>"
+          );
+        })
+        .join("");
+      return;
+    }
+    var query = state.iconQuery.trim().toLowerCase();
+    var visible = group.parts.filter(function (part) {
+      if (!query) return true;
+      return (
+        part.name.toLowerCase().indexOf(query) !== -1 ||
+        part.label.toLowerCase().indexOf(query) !== -1
+      );
+    });
+    els.detailIconCount.textContent =
+      visible.length === group.parts.length
+        ? group.parts.length + (group.parts.length === 1 ? " icon" : " icons")
+        : visible.length + " of " + group.parts.length + " icons";
+    els.detailParts.className = "icon-grid";
+    els.detailParts.innerHTML = visible.length
+      ? visible
+          .map(function (part) {
+            return (
+              '<div class="icon-tile' +
+              (state.currentPart && state.currentPart.id === part.id
+                ? " is-active"
+                : "") +
+              '" data-part="' + escapeHtml(part.id) +
+              '" tabindex="0" role="button" aria-label="' +
+              escapeHtml(part.label) + '">' +
+              '<span class="icon-tile-media"><img src="/api/thumb/' +
+              encodeURIComponent(part.id) + '" alt="' +
+              escapeHtml(part.label) + '" loading="lazy"></span>' +
+              '<span class="icon-tile-name">' + escapeHtml(part.name) + "</span>" +
+              '<span class="icon-tile-meta">' + escapeHtml(partMeta(part)) + "</span>" +
+              '<a class="icon-tile-download" href="/api/download/' +
+              encodeURIComponent(part.id) + '" download>Download</a>' +
+              "</div>"
+            );
+          })
+          .join("")
+      : '<p class="icon-empty">No icons match.</p>';
+  }
+
   function openDetail(group) {
     state.currentGroup = group;
+    state.iconQuery = "";
+    els.detailIconSearch.value = "";
+    var iconGroup = isIconGroup(group);
+    els.detailPanel.classList.toggle("is-icon", iconGroup);
+    els.detailIconTools.hidden = !iconGroup;
     els.detailCategory.textContent = group.category;
     els.detailTitle.textContent = group.name;
-    els.detailParts.innerHTML = group.parts
-      .map(function (part) {
-        return (
-          '<button type="button" class="part" data-part="' + escapeHtml(part.id) + '">' +
-          "<span>" + escapeHtml(part.label) + "</span>" +
-          "<small>" + escapeHtml(partMeta(part)) + "</small></button>"
-        );
-      })
-      .join("");
     els.detail.hidden = false;
     document.body.style.overflow = "hidden";
+    state.currentPart = null;
+    renderDetailParts();
     selectPart(coverPart(group));
     els.detailClose.focus();
   }
-
   function closeDetail() {
     els.detail.hidden = true;
     document.body.style.overflow = "";
@@ -251,13 +333,32 @@
     }
   });
 
-  els.detailParts.addEventListener("click", function (event) {
-    var button = event.target.closest("[data-part]");
-    if (!button || !state.currentGroup) return;
+  function pickPartFromEvent(event) {
+    var tile = event.target.closest("[data-part]");
+    if (!tile || !state.currentGroup) return;
     var part = state.currentGroup.parts.find(function (p) {
-      return p.id === button.dataset.part;
+      return p.id === tile.dataset.part;
     });
     if (part) selectPart(part);
+  }
+
+  els.detailParts.addEventListener("click", function (event) {
+    if (event.target.closest("a")) return; // per-icon Download link
+    pickPartFromEvent(event);
+  });
+
+  els.detailParts.addEventListener("keydown", function (event) {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    if (event.target.closest("a")) return;
+    var tile = event.target.closest("[data-part]");
+    if (!tile || event.target !== tile) return;
+    event.preventDefault();
+    pickPartFromEvent(event);
+  });
+
+  els.detailIconSearch.addEventListener("input", function () {
+    state.iconQuery = els.detailIconSearch.value;
+    renderDetailParts();
   });
 
   els.detailDownloadAll.addEventListener("click", function () {

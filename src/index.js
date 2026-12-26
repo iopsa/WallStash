@@ -7,13 +7,24 @@ const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const UPLOAD_SLOTS = ["desktop-1", "desktop-2", "desktop-3", "mobile"];
 const REQUIRED_SLOTS = ["desktop-1", "desktop-2", "mobile"];
-const MIME_EXTENSIONS = {
+const WALLPAPER_MIME_EXTENSIONS = {
   "image/jpeg": ["jpg", "jpeg"],
   "image/png": ["png"],
   "image/webp": ["webp"],
   "image/avif": ["avif"],
 };
+// Icon collections accept mixed formats, including SVG. Wallpaper groups
+// keep the narrower set above.
+const ICON_MIME_EXTENSIONS = {
+  ...WALLPAPER_MIME_EXTENSIONS,
+  "image/svg+xml": ["svg"],
+};
+const ICON_CATEGORY = "Icon";
+// 25 sessions per request stays well under the Workers subrequest limit;
+// the CLI repeats batches automatically, so collections are unbounded.
+const MAX_ICON_BATCH = 25;
 const SLOT_PROPERTY = "wallstashSlot";
+const KIND_PROPERTY = "wallstashKind";
 const FOLDER_MIME = "application/vnd.google-apps.folder";
 const INDEX_TTL_MS = 5 * 60 * 1000;
 const MAX_DEPTH = 3;
@@ -46,6 +57,18 @@ export function isConfigured(env) {
   return SECRET_NAMES.every(
     (name) => typeof env?.[name] === "string" && env[name].trim().length > 0,
   );
+}
+
+function isIconCategory(category) {
+  return (
+    typeof category === "string" &&
+    category.trim().toLowerCase() === ICON_CATEGORY.toLowerCase()
+  );
+}
+
+function canonicalCategory(category) {
+  if (!category) return "General";
+  return isIconCategory(category) ? ICON_CATEGORY : category;
 }
 
 function json(body, status = 200, extraHeaders = {}) {
@@ -209,6 +232,27 @@ export function classifyParts(images) {
   });
 }
 
+export function classifyIconParts(images) {
+  return [...images]
+    .sort((a, b) =>
+      String(a.name).localeCompare(String(b.name), undefined, {
+        numeric: true,
+        sensitivity: "base",
+      }),
+    )
+    .map((file, i) => ({
+      id: file.id,
+      label: String(file.name || "").replace(/\.[^.]+$/, ""),
+      kind: "icon",
+      index: i + 1,
+      name: file.name,
+      mimeType: file.mimeType,
+      size: file.size != null ? Number(file.size) : null,
+      width: Number(file.imageMediaMetadata?.width) || null,
+      height: Number(file.imageMediaMetadata?.height) || null,
+    }));
+}
+
 export async function scanDrive(env, fetchImpl) {
   const token = await getAccessToken(env, fetchImpl);
   const groups = [];
@@ -234,19 +278,24 @@ export async function scanDrive(env, fetchImpl) {
     const subfolders = children.filter((f) => f.mimeType === FOLDER_MIME);
 
     if (folder.depth >= 1 && images.length > 0) {
-      const parts = classifyParts(images);
+      const category = canonicalCategory(folder.category);
+      const type = isIconCategory(category) ? "icon" : "wallpaper";
+      const parts =
+        type === "icon" ? classifyIconParts(images) : classifyParts(images);
       for (const part of parts) {
         const source = images.find((f) => f.id === part.id);
         fileIndex.set(part.id, {
           name: part.name,
           mimeType: part.mimeType,
+          kind: part.kind,
           thumbnailLink: source?.thumbnailLink || null,
         });
       }
       groups.push({
         id: folder.id,
         name: folder.name,
-        category: folder.category || "General",
+        category,
+        type,
         createdTime: folder.createdTime || null,
         modifiedTime: folder.modifiedTime || null,
         parts,
@@ -307,12 +356,23 @@ async function serveThumb(fileId, env, fetchImpl, headOnly) {
   });
   if (!upstream.ok) return json({ error: "drive_unavailable" }, 502);
 
+  const upstreamType = upstream.headers.get("content-type") || "";
+  const servingSvg =
+    entry.mimeType === "image/svg+xml" &&
+    (!entry.thumbnailLink || upstreamType.includes("image/svg+xml"));
   const headers = {
-    "content-type":
-      upstream.headers.get("content-type") || entry.mimeType || "image/jpeg",
+    "content-type": servingSvg
+      ? "image/svg+xml"
+      : upstreamType || entry.mimeType || "image/jpeg",
     "cache-control": "public, max-age=86400, stale-while-revalidate=604800",
     ...SECURITY_HEADERS,
   };
+  if (servingSvg) {
+    // An SVG opened directly must never run script in this origin.
+    headers["content-security-policy"] = "default-src 'none'; sandbox";
+    headers["content-disposition"] =
+      `inline; filename="${String(entry.name || "icon.svg").replace(/["\\]/g, "_")}"`;
+  }
   const length = upstream.headers.get("content-length");
   if (length) headers["content-length"] = length;
   if (headOnly) {
@@ -408,7 +468,7 @@ function cleanName(value, maxLength) {
 // validated strictly: basename only (no path separators), no control or
 // filesystem-hostile characters, bounded length, and an extension that
 // matches the declared MIME type.
-function cleanFileName(value, mimeType) {
+function cleanFileName(value, mimeType, mimeExtensions = WALLPAPER_MIME_EXTENSIONS) {
   if (typeof value !== "string") return null;
   const name = value.trim().replace(/\s+/g, " ");
   if (!name || name.length > 120) return null;
@@ -417,7 +477,7 @@ function cleanFileName(value, mimeType) {
   const dot = name.lastIndexOf(".");
   if (dot <= 0) return null;
   const extension = name.slice(dot + 1).toLowerCase();
-  if (!MIME_EXTENSIONS[mimeType]?.includes(extension)) return null;
+  if (!mimeExtensions[mimeType]?.includes(extension)) return null;
   return name;
 }
 
@@ -429,33 +489,78 @@ function validateUploadInit(body) {
   if (body.category != null && String(body.category).trim() !== "") {
     category = cleanName(body.category, 50);
     if (!category) return { error: "invalid category" };
+    category = canonicalCategory(category);
   }
-  if (!Array.isArray(body.files) || body.files.length < 1 || body.files.length > 4) {
-    return { error: "files must contain 1 to 4 entries" };
+  const isIcon = isIconCategory(category);
+  const maxFiles = isIcon ? MAX_ICON_BATCH : 4;
+  if (
+    !Array.isArray(body.files) ||
+    body.files.length < 1 ||
+    body.files.length > maxFiles
+  ) {
+    return {
+      error: isIcon
+        ? `files must contain 1 to ${MAX_ICON_BATCH} entries per batch`
+        : "files must contain 1 to 4 entries",
+    };
   }
-  const seen = new Set();
-  const seenNames = new Set();
+  const mimeExtensions = isIcon
+    ? ICON_MIME_EXTENSIONS
+    : WALLPAPER_MIME_EXTENSIONS;
+  const seenSlots = new Set();
+  const seenNames = new Map();
+  const duplicateNames = [];
   const files = [];
   for (const entry of body.files) {
     if (!entry || typeof entry !== "object") return { error: "invalid file entry" };
     const { slot, name, mimeType, size } = entry;
-    if (!UPLOAD_SLOTS.includes(slot) || seen.has(slot)) {
-      return { error: `invalid or duplicate slot: ${slot}` };
+    if (isIcon) {
+      if (slot != null && slot !== "icon") {
+        return { error: `icon files do not use slot: ${slot}` };
+      }
+    } else {
+      if (!UPLOAD_SLOTS.includes(slot) || seenSlots.has(slot)) {
+        return { error: `invalid or duplicate slot: ${slot}` };
+      }
+      seenSlots.add(slot);
     }
-    seen.add(slot);
-    if (!MIME_EXTENSIONS[mimeType]) return { error: `unsupported type for ${slot}` };
-    const fileName = cleanFileName(name, mimeType);
-    if (!fileName) return { error: `invalid file name for ${slot}` };
-    if (seenNames.has(fileName.toLowerCase())) {
-      return { error: `duplicate file name: ${fileName}` };
+    const label = isIcon ? "icon" : slot;
+    if (!mimeExtensions[mimeType]) {
+      return { error: `unsupported type for ${label}` };
     }
-    seenNames.add(fileName.toLowerCase());
+    const fileName = cleanFileName(name, mimeType, mimeExtensions);
+    if (!fileName) return { error: `invalid file name for ${label}` };
+    const nameKey = fileName.toLowerCase();
+    if (seenNames.has(nameKey)) {
+      if (isIcon) {
+        if (!duplicateNames.includes(seenNames.get(nameKey))) {
+          duplicateNames.push(seenNames.get(nameKey));
+        }
+      } else {
+        return { error: `duplicate file name: ${fileName}` };
+      }
+    } else {
+      seenNames.set(nameKey, fileName);
+    }
     if (!Number.isInteger(size) || size <= 0 || size > MAX_UPLOAD_BYTES) {
-      return { error: `invalid size for ${slot}` };
+      return { error: `invalid size for ${label}` };
     }
-    files.push({ slot, name: fileName, mimeType, size });
+    files.push({
+      slot: isIcon ? "icon" : slot,
+      name: fileName,
+      mimeType,
+      size,
+    });
   }
-  return { groupName, category, files };
+  if (duplicateNames.length > 0) {
+    return {
+      error: "duplicate file names in this batch",
+      code: "file_exists",
+      status: 409,
+      names: duplicateNames,
+    };
+  }
+  return { groupName, category, files, isIcon };
 }
 
 function escapeQueryValue(value) {
@@ -480,19 +585,35 @@ async function findFolder(parentId, name, token, fetchImpl) {
   return data.files?.[0] || null;
 }
 
-async function createFolder(parentId, name, token, fetchImpl) {
+async function createFolder(parentId, name, token, fetchImpl, appProperties) {
   const res = await fetchImpl(`${DRIVE_API}/files?supportsAllDrives=true`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${token}`,
       "content-type": "application/json",
     },
-    body: JSON.stringify({ name, mimeType: FOLDER_MIME, parents: [parentId] }),
+    body: JSON.stringify({
+      name,
+      mimeType: FOLDER_MIME,
+      parents: [parentId],
+      ...(appProperties ? { appProperties } : {}),
+    }),
   });
   if (!res.ok) throw new Error("drive folder create failed");
   const data = await res.json();
   if (!data.id) throw new Error("drive folder create missing id");
   return data;
+}
+
+// The Icon category folder may have been created by hand with any casing
+// ("icon", "ICON"); reuse it instead of creating a second category folder.
+async function findIconCategoryFolder(parentId, token, fetchImpl) {
+  const children = await listChildren(parentId, token, fetchImpl);
+  return (
+    children.find(
+      (f) => f.mimeType === FOLDER_MIME && isIconCategory(f.name),
+    ) || null
+  );
 }
 
 async function ensureFolder(parentId, name, token, fetchImpl) {
@@ -516,12 +637,15 @@ async function createUploadSession(file, groupFolderId, origin, token, fetchImpl
     {
       method: "POST",
       headers,
-      // The slot travels in appProperties so classification never depends
-      // on the (free-form) file name.
+      // The slot/kind travels in appProperties so classification never
+      // depends on the (free-form) file name.
       body: JSON.stringify({
         name,
         parents: [groupFolderId],
-        appProperties: { [SLOT_PROPERTY]: file.slot },
+        appProperties:
+          file.slot === "icon"
+            ? { [KIND_PROPERTY]: "icon" }
+            : { [SLOT_PROPERTY]: file.slot },
       }),
     },
   );
@@ -541,15 +665,24 @@ async function handleUploadInit(request, env, fetchImpl) {
   }
   const validated = validateUploadInit(body);
   if (validated.error) {
-    return json({ error: "invalid_request", message: validated.error }, 400);
+    return json(
+      {
+        error: validated.code || "invalid_request",
+        message: validated.error,
+        ...(validated.names ? { names: validated.names } : {}),
+      },
+      validated.status || 400,
+    );
   }
-  const { groupName, category, files } = validated;
+  const { groupName, category, files, isIcon } = validated;
 
   const token = await getAccessToken(env, fetchImpl);
   let parentId = env.ROOT_FOLDER_ID;
   let categoryFolder = null;
   if (category) {
-    categoryFolder = await findFolder(parentId, category, token, fetchImpl);
+    categoryFolder = isIcon
+      ? await findIconCategoryFolder(parentId, token, fetchImpl)
+      : await findFolder(parentId, category, token, fetchImpl);
     if (categoryFolder) parentId = categoryFolder.id;
   }
   // Look the group up before creating anything: a brand-new group must
@@ -561,7 +694,9 @@ async function handleUploadInit(request, env, fetchImpl) {
     : await findFolder(parentId, groupName, token, fetchImpl);
   if (!group) {
     const provided = new Set(files.map((f) => f.slot));
-    const missing = REQUIRED_SLOTS.filter((slot) => !provided.has(slot));
+    const missing = isIcon
+      ? []
+      : REQUIRED_SLOTS.filter((slot) => !provided.has(slot));
     if (missing.length > 0) {
       return json(
         {
@@ -577,7 +712,13 @@ async function handleUploadInit(request, env, fetchImpl) {
     if (category && !categoryFolder) {
       parentId = (await createFolder(parentId, category, token, fetchImpl)).id;
     }
-    group = await createFolder(parentId, groupName, token, fetchImpl);
+    group = await createFolder(
+      parentId,
+      groupName,
+      token,
+      fetchImpl,
+      isIcon ? { [KIND_PROPERTY]: "icon" } : undefined,
+    );
   }
 
   // Refuse to overwrite a slot that is already filled in this group.
@@ -585,14 +726,35 @@ async function handleUploadInit(request, env, fetchImpl) {
   const images = children.filter(
     (f) => typeof f.mimeType === "string" && f.mimeType.startsWith("image/"),
   );
-  const occupied = new Set(
-    classifyParts(images).map((p) =>
-      p.kind === "mobile" ? "mobile" : `desktop-${p.index}`,
-    ),
-  );
-  const conflicts = files.map((f) => f.slot).filter((slot) => occupied.has(slot));
-  if (conflicts.length > 0) {
-    return json({ error: "slot_exists", slots: conflicts }, 409);
+  if (isIcon) {
+    const existingNames = new Set(
+      images.map((f) => String(f.name).toLowerCase()),
+    );
+    const nameConflicts = files
+      .map((f) => f.name)
+      .filter((name) => existingNames.has(name.toLowerCase()));
+    if (nameConflicts.length > 0) {
+      return json(
+        {
+          error: "file_exists",
+          names: nameConflicts,
+          message: `already in this group: ${nameConflicts.join(", ")}`,
+        },
+        409,
+      );
+    }
+  } else {
+    const occupied = new Set(
+      classifyParts(images).map((p) =>
+        p.kind === "mobile" ? "mobile" : `desktop-${p.index}`,
+      ),
+    );
+    const conflicts = files
+      .map((f) => f.slot)
+      .filter((slot) => occupied.has(slot));
+    if (conflicts.length > 0) {
+      return json({ error: "slot_exists", slots: conflicts }, 409);
+    }
   }
 
   const origin = request.headers.get("origin") || "";
@@ -601,7 +763,12 @@ async function handleUploadInit(request, env, fetchImpl) {
     uploads.push(await createUploadSession(file, group.id, origin, token, fetchImpl));
   }
   return json({
-    group: { name: groupName, category: category || "General", folderId: group.id },
+    group: {
+      name: groupName,
+      category: category || "General",
+      type: isIcon ? "icon" : "wallpaper",
+      folderId: group.id,
+    },
     uploads,
   });
 }
@@ -628,7 +795,7 @@ async function handleUploadComplete(request) {
 // folder (or a single part file) to the Google Drive Trash, never a
 // permanent delete, so mistakes can be undone from Drive.
 
-function validateDelete(body, needsSlot) {
+function validateDelete(body, needsPart) {
   if (!body || typeof body !== "object") return { error: "invalid body" };
   const groupName = cleanName(body.groupName, 80);
   if (!groupName) return { error: "invalid groupName" };
@@ -639,15 +806,38 @@ function validateDelete(body, needsSlot) {
   if (body.category != null && String(body.category).trim() !== "") {
     category = cleanName(body.category, 50);
     if (!category) return { error: "invalid category" };
+    category = canonicalCategory(category);
   }
   let slot = null;
-  if (needsSlot) {
-    if (!UPLOAD_SLOTS.includes(body.slot)) {
-      return { error: `invalid slot: ${body.slot}` };
+  let fileName = null;
+  if (needsPart) {
+    const hasSlot = body.slot != null && String(body.slot).trim() !== "";
+    const hasFileName =
+      body.fileName != null && String(body.fileName).trim() !== "";
+    if (hasSlot === hasFileName) {
+      return { error: "provide exactly one of slot or fileName" };
     }
-    slot = body.slot;
+    if (hasSlot) {
+      if (!UPLOAD_SLOTS.includes(body.slot)) {
+        return { error: `invalid slot: ${body.slot}` };
+      }
+      slot = body.slot;
+    } else {
+      if (typeof body.fileName !== "string") {
+        return { error: "invalid fileName" };
+      }
+      fileName = body.fileName.trim();
+      if (
+        !fileName ||
+        fileName.length > 120 ||
+        fileName.startsWith(".") ||
+        /[/\\\u0000-\u001f\u007f]/.test(fileName)
+      ) {
+        return { error: "invalid fileName" };
+      }
+    }
   }
-  return { groupName, category, slot };
+  return { groupName, category, slot, fileName };
 }
 
 function isImage(file) {
@@ -681,12 +871,13 @@ async function locateGroups(env, fetchImpl, groupName, category) {
     }
     for (const sub of subfolders) {
       if (sub.name !== groupName) continue;
-      if (category && category !== folder.name) continue;
+      const folderCategory = canonicalCategory(folder.name);
+      if (category && category !== folderCategory) continue;
       const subChildren = await listChildren(sub.id, token, fetchImpl);
       candidates.push({
         id: sub.id,
         name: sub.name,
-        category: folder.name,
+        category: folderCategory,
         images: subChildren.filter(isImage),
       });
     }
@@ -709,7 +900,7 @@ async function trashDriveFile(fileId, token, fetchImpl) {
   if (!res.ok) throw new Error("drive trash failed");
 }
 
-async function handleDelete(request, env, fetchImpl, needsSlot) {
+async function handleDelete(request, env, fetchImpl, needsPart) {
   const length = Number(request.headers.get("content-length")) || 0;
   if (length > 64 * 1024) return json({ error: "invalid_request" }, 413);
   let body;
@@ -718,11 +909,11 @@ async function handleDelete(request, env, fetchImpl, needsSlot) {
   } catch {
     return json({ error: "invalid_request", message: "invalid JSON" }, 400);
   }
-  const validated = validateDelete(body, needsSlot);
+  const validated = validateDelete(body, needsPart);
   if (validated.error) {
     return json({ error: "invalid_request", message: validated.error }, 400);
   }
-  const { groupName, category, slot } = validated;
+  const { groupName, category, slot, fileName } = validated;
 
   const { token, candidates } = await locateGroups(
     env,
@@ -743,7 +934,7 @@ async function handleDelete(request, env, fetchImpl, needsSlot) {
   }
   const group = candidates[0];
 
-  if (!needsSlot) {
+  if (!needsPart) {
     await trashDriveFile(group.id, token, fetchImpl);
     await invalidateIndex(request);
     return json({
@@ -753,15 +944,33 @@ async function handleDelete(request, env, fetchImpl, needsSlot) {
     });
   }
 
-  const matches = classifyParts(group.images).filter(
-    (p) => (p.kind === "mobile" ? "mobile" : `desktop-${p.index}`) === slot,
-  );
+  let matches;
+  if (fileName) {
+    matches = group.images
+      .filter((f) => f.name === fileName)
+      .map((f) => ({ id: f.id, name: f.name }));
+  } else {
+    if (isIconCategory(group.category)) {
+      return json(
+        {
+          error: "invalid_request",
+          message: "icon parts are deleted by fileName, not slot",
+        },
+        400,
+      );
+    }
+    matches = classifyParts(group.images).filter(
+      (p) => (p.kind === "mobile" ? "mobile" : `desktop-${p.index}`) === slot,
+    );
+  }
   if (matches.length === 0) return json({ error: "part_not_found" }, 404);
   if (matches.length > 1) {
     return json(
       {
         error: "ambiguous_part",
-        message: "more than one file fills this slot; delete by hand in Drive",
+        message: fileName
+          ? "more than one file has this name; delete by hand in Drive"
+          : "more than one file fills this slot; delete by hand in Drive",
       },
       409,
     );
@@ -773,7 +982,7 @@ async function handleDelete(request, env, fetchImpl, needsSlot) {
     ok: true,
     trashed: true,
     group: { name: group.name, category: group.category },
-    part: { slot, name: part.name },
+    part: slot ? { slot, name: part.name } : { name: part.name },
   });
 }
 

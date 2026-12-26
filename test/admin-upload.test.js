@@ -748,3 +748,279 @@ test("init still refuses a filled slot on a subset upload", async () => {
   assert.equal((await res.json()).error, "slot_exists");
   assert.equal(drive.sessions.length, 0);
 });
+
+// --- Icon collections ------------------------------------------------------
+
+const ICON_FILES = [
+  { name: "home.png", mimeType: "image/png", size: 1000 },
+  { name: "settings.svg", mimeType: "image/svg+xml", size: 800 },
+  { name: "camera.jpg", mimeType: "image/jpeg", size: 2000 },
+  { name: "mail.webp", mimeType: "image/webp", size: 900 },
+  { name: "music.avif", mimeType: "image/avif", size: 1100 },
+  { name: "maps.jpeg", mimeType: "image/jpeg", size: 1200 },
+];
+
+function seededIconDrive() {
+  return mockDrive({
+    rootFolderId123: [driveFile("categoryIcon001", "icon", FOLDER)],
+    categoryIcon001: [driveFile("groupIcons00001", "App Icons", FOLDER)],
+    groupIcons00001: [
+      driveFile("iconHome0000001", "home.png", "image/png", {
+        appProperties: { wallstashKind: "icon" },
+      }),
+      driveFile("iconSettings001", "settings.svg", "image/svg+xml", {
+        appProperties: { wallstashKind: "icon" },
+      }),
+    ],
+  });
+}
+
+test("init uploads many mixed-format icons into one new Icon group", async () => {
+  _clearCaches();
+  const drive = mockDrive({ rootFolderId123: [] });
+  const res = await handleRequest(
+    adminReq(
+      "/api/admin/uploads/init",
+      { groupName: "App Icons", category: "icon", files: ICON_FILES },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    { fetch: drive.fetchImpl, ...DEPS },
+  );
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.group.category, "Icon");
+  assert.equal(data.group.type, "icon");
+  assert.equal(data.uploads.length, 6);
+  assert.deepEqual(
+    data.uploads.map((u) => u.name),
+    ICON_FILES.map((f) => f.name),
+  );
+  assert.ok(data.uploads.every((u) => u.slot === "icon"));
+  // Canonical category folder, group folder tagged as an icon collection.
+  assert.equal(drive.created[0].name, "Icon");
+  assert.equal(drive.created[1].name, "App Icons");
+  assert.deepEqual(drive.created[1].appProperties, { wallstashKind: "icon" });
+  assert.deepEqual(
+    drive.sessions.map((s) => s.body.appProperties),
+    ICON_FILES.map(() => ({ wallstashKind: "icon" })),
+  );
+  assert.equal(
+    drive.sessions[1].headers.get("x-upload-content-type"),
+    "image/svg+xml",
+  );
+});
+
+test("init adds icons to an existing Icon group under any category casing", async () => {
+  _clearCaches();
+  const drive = seededIconDrive();
+  const res = await handleRequest(
+    adminReq(
+      "/api/admin/uploads/init",
+      {
+        groupName: "App Icons",
+        category: "ICON",
+        files: [
+          { name: "camera.jpg", mimeType: "image/jpeg", size: 2000 },
+          { name: "mail.webp", mimeType: "image/webp", size: 900 },
+        ],
+      },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    { fetch: drive.fetchImpl, ...DEPS },
+  );
+  assert.equal(res.status, 200);
+  assert.equal(drive.created.length, 0);
+  assert.equal(drive.sessions.length, 2);
+  for (const session of drive.sessions) {
+    assert.deepEqual(session.body.parents, ["groupIcons00001"]);
+  }
+});
+
+test("init refuses duplicate icon names with 409 and the conflicting names", async () => {
+  _clearCaches();
+  const drive = seededIconDrive();
+  const deps = { fetch: drive.fetchImpl, ...DEPS };
+
+  // Name already in the group.
+  const existing = await handleRequest(
+    adminReq(
+      "/api/admin/uploads/init",
+      {
+        groupName: "App Icons",
+        category: "Icon",
+        files: [{ name: "Home.PNG", mimeType: "image/png", size: 1000 }],
+      },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    deps,
+  );
+  assert.equal(existing.status, 409);
+  const existingData = await existing.json();
+  assert.equal(existingData.error, "file_exists");
+  assert.deepEqual(existingData.names, ["Home.PNG"]);
+
+  // Duplicate inside one batch.
+  const batch = await handleRequest(
+    adminReq(
+      "/api/admin/uploads/init",
+      {
+        groupName: "App Icons",
+        category: "Icon",
+        files: [
+          { name: "camera.jpg", mimeType: "image/jpeg", size: 1000 },
+          { name: "CAMERA.jpg", mimeType: "image/jpeg", size: 1000 },
+        ],
+      },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    deps,
+  );
+  assert.equal(batch.status, 409);
+  const batchData = await batch.json();
+  assert.equal(batchData.error, "file_exists");
+  assert.deepEqual(batchData.names, ["camera.jpg"]);
+  assert.equal(drive.sessions.length, 0);
+});
+
+test("icon rules do not loosen wallpaper groups", async () => {
+  _clearCaches();
+  const drive = mockDrive({ rootFolderId123: [] });
+  const deps = { fetch: drive.fetchImpl, ...DEPS };
+  const badBodies = [
+    // SVG in a wallpaper slot.
+    {
+      ...VALID_BODY,
+      files: VALID_BODY.files.map((f) =>
+        f.slot === "desktop-1"
+          ? { ...f, name: "a.svg", mimeType: "image/svg+xml" }
+          : f,
+      ),
+    },
+    // Slotless files outside the Icon category.
+    { groupName: "Loose", category: "Nature", files: ICON_FILES.slice(0, 2) },
+    // Wallpaper slots inside the Icon category.
+    { groupName: "App Icons", category: "Icon", files: VALID_BODY.files },
+    // More than one batch of icons per request.
+    {
+      groupName: "App Icons",
+      category: "Icon",
+      files: Array.from({ length: 101 }, (_, i) => ({
+        name: `icon-${i}.png`,
+        mimeType: "image/png",
+        size: 100,
+      })),
+    },
+  ];
+  for (const body of badBodies) {
+    const res = await handleRequest(
+      adminReq("/api/admin/uploads/init", body, ENV.ADMIN_PASSWORD),
+      ENV,
+      deps,
+    );
+    assert.equal(res.status, 400, JSON.stringify(body).slice(0, 120));
+  }
+  assert.equal(drive.sessions.length, 0);
+  assert.equal(drive.created.length, 0);
+});
+
+test("part delete trashes one icon by file name", async () => {
+  _clearCaches();
+  const drive = seededIconDrive();
+  const res = await handleRequest(
+    adminReq(
+      "/api/admin/parts/delete",
+      {
+        groupName: "App Icons",
+        category: "icon",
+        fileName: "settings.svg",
+        confirmName: "App Icons",
+      },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    { fetch: drive.fetchImpl, ...DEPS },
+  );
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), {
+    ok: true,
+    trashed: true,
+    group: { name: "App Icons", category: "Icon" },
+    part: { name: "settings.svg" },
+  });
+  assert.deepEqual(drive.trashed, [
+    { id: "iconSettings001", body: { trashed: true } },
+  ]);
+  assert.deepEqual(
+    drive.children.get("groupIcons00001").map((f) => f.id),
+    ["iconHome0000001"],
+  );
+});
+
+test("icon part delete fails closed on missing, ambiguous, or slot targets", async () => {
+  _clearCaches();
+  const drive = mockDrive({
+    rootFolderId123: [driveFile("categoryIcon001", "Icon", FOLDER)],
+    categoryIcon001: [driveFile("groupIcons00001", "App Icons", FOLDER)],
+    groupIcons00001: [
+      driveFile("iconHome0000001", "home.png", "image/png"),
+      driveFile("iconHome0000002", "home.png", "image/png"),
+    ],
+  });
+  const deps = { fetch: drive.fetchImpl, ...DEPS };
+  const base = {
+    groupName: "App Icons",
+    category: "Icon",
+    confirmName: "App Icons",
+  };
+
+  const missing = await handleRequest(
+    adminReq(
+      "/api/admin/parts/delete",
+      { ...base, fileName: "nope.png" },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    deps,
+  );
+  assert.equal(missing.status, 404);
+  assert.deepEqual(await missing.json(), { error: "part_not_found" });
+
+  const ambiguous = await handleRequest(
+    adminReq(
+      "/api/admin/parts/delete",
+      { ...base, fileName: "home.png" },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    deps,
+  );
+  assert.equal(ambiguous.status, 409);
+  assert.equal((await ambiguous.json()).error, "ambiguous_part");
+
+  const slot = await handleRequest(
+    adminReq(
+      "/api/admin/parts/delete",
+      { ...base, slot: "desktop-1" },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    deps,
+  );
+  assert.equal(slot.status, 400);
+
+  const both = await handleRequest(
+    adminReq(
+      "/api/admin/parts/delete",
+      { ...base, slot: "desktop-1", fileName: "home.png" },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    deps,
+  );
+  assert.equal(both.status, 400);
+  assert.equal(drive.trashed.length, 0);
+});

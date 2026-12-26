@@ -46,6 +46,11 @@ WallStash/                  <- ROOT_FOLDER_ID
     desktop-1.jpg
     desktop-2.jpg
     mobile.jpg
+  Icon/                     <- icon collections (category "Icon")
+    App Icons/              <- one group, many icons
+      home.png
+      settings.svg
+      camera.jpg
 ```
 
 File names are free-form — `<Theme> - <Subject> <Position>.jpg` is the house
@@ -65,6 +70,13 @@ their name, then to orientation:
 
 Any image extension works (`.jpg`, `.png`, `.webp`, …). Non-image files are
 ignored.
+
+Groups under the **Icon** category (matched case-insensitively, shown as
+"Icon") are icon collections instead of wallpaper groups: one group holds
+as many icons as you like, in mixed formats (JPEG, PNG, WebP, AVIF and
+SVG), with no Desktop/Mobile slots. The gallery shows an "N Icons" badge,
+and the group detail is a searchable grid with a download per icon.
+Creating the `Icon/<group>` folders by hand in Drive works too.
 
 ## Secrets
 
@@ -144,6 +156,28 @@ WALLSTASH_ADMIN_PASSWORD='your-admin-password' node scripts/upload.mjs \
   refuses with `409 slot_exists` instead of overwriting. Uploading straight
   to Drive by hand still works too.
 
+### Icon collections
+
+Upload a whole folder of icons (supported images directly inside it, not
+recursive, sorted by name) or repeat `--file`. Formats may be mixed,
+including SVG, up to 50 MB per file. The CLI sends batches of 25 files
+per API request and repeats automatically, so a collection can grow
+without a practical limit; adding more icons to an existing Icon group
+works the same way. File names are kept as-is, and a name that already
+exists in the group is refused with `409 file_exists` (nothing is
+overwritten).
+
+```sh
+WALLSTASH_ADMIN_PASSWORD=... node scripts/upload.mjs \
+  --url https://wallstash.example.workers.dev \
+  --group "App Icons" --category Icon --dir ./folder-icon
+
+WALLSTASH_ADMIN_PASSWORD=... node scripts/upload.mjs \
+  --url https://wallstash.example.workers.dev \
+  --group "App Icons" --category Icon \
+  --file home.png --file settings.svg
+```
+
 ## Deleting
 
 Deletes are CLI-only too, locked by the same admin password from the
@@ -176,6 +210,15 @@ WALLSTASH_ADMIN_PASSWORD=... node scripts/upload.mjs \
   --desktop-1 "Sol - Saturn Left.jpg"
 ```
 
+Delete a single icon from an Icon collection by its file name:
+
+```sh
+WALLSTASH_ADMIN_PASSWORD=... node scripts/delete.mjs \
+  --url https://wallstash.example.workers.dev \
+  --group "App Icons" --category Icon \
+  --file "settings.svg" --confirm "App Icons"
+```
+
 ## API
 
 | Endpoint | Description |
@@ -187,4 +230,10 @@ WALLSTASH_ADMIN_PASSWORD=... node scripts/upload.mjs \
 | `POST /api/admin/uploads/init` | Admin only (`X-Admin-Password` header): create folders + Drive upload sessions |
 | `POST /api/admin/uploads/complete` | Admin only: refresh the cached index after uploading |
 | `POST /api/admin/groups/delete` | Admin only: trash a whole group (`groupName`, optional `category`, `confirmName`) |
-| `POST /api/admin/parts/delete` | Admin only: trash one part (`groupName`, optional `category`, `slot`, `confirmName`) |
+| `POST /api/admin/parts/delete` | Admin only: trash one part (`groupName`, optional `category`, `slot` or `fileName`, `confirmName`) |
+
+Upload init takes wallpaper files as `{slot, name, mimeType, size}` (max 4)
+and, for the Icon category, icon files as `{name, mimeType, size}` (max 25
+per request; repeat the call to add more). `GET /api/wallpapers` marks each
+group with `type: "wallpaper"` or `type: "icon"`; icon parts carry
+`kind: "icon"` and a label taken from the file name.
