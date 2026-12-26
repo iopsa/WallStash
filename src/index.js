@@ -654,14 +654,14 @@ export async function handleRequest(request, env, deps = {}) {
       if (headOnly) {
         return new Response(null, {
           status: 200,
-          headers: { "content-type": "application/json; charset=utf-8", ...SECURITY_HEADERS },
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+            ...SECURITY_HEADERS,
+          },
         });
       }
-      return json(
-        { groups },
-        200,
-        { "cache-control": "public, max-age=300" },
-      );
+      return json({ groups }, 200, { "cache-control": "no-store" });
     }
 
     const thumbMatch = pathname.match(/^\/api\/thumb\/([^/]+)$/);

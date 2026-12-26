@@ -85,6 +85,7 @@ test("scan builds groups with categories and classified parts", async () => {
     fetch: mockFetch(),
   });
   assert.equal(res.status, 200);
+  assert.equal(res.headers.get("cache-control"), "no-store");
   const { groups } = await res.json();
   assert.equal(groups.length, 2);
 

@@ -323,7 +323,7 @@
 
   function load() {
     els.status.textContent = "Loading wallpapers…";
-    fetch("/api/wallpapers")
+    fetch("/api/wallpapers", { cache: "no-store" })
       .then(function (res) {
         if (res.status === 503) {
           throw new Error("not_configured");
