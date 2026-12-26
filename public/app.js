@@ -27,6 +27,7 @@
     detailIconTools: document.getElementById("detail-icon-tools"),
     detailIconSearch: document.getElementById("detail-icon-search"),
     detailIconCount: document.getElementById("detail-icon-count"),
+    detailPreview: document.getElementById("detail-preview"),
     detailImage: document.getElementById("detail-image"),
     detailCategory: document.getElementById("detail-category"),
     detailTitle: document.getElementById("detail-title"),
@@ -84,6 +85,30 @@
     return (
       group.type === "icon" ||
       String(group.category || "").toLowerCase() === "icon"
+    );
+  }
+
+  // Icon media boxes follow each file's own dimensions so opaque icons
+  // fill their card/tile/preview exactly instead of floating inside a
+  // fixed-ratio frame. Unknown dimensions (some SVGs) fall back to 1:1.
+  function iconRatio(part) {
+    var width = Number(part && part.width);
+    var height = Number(part && part.height);
+    if (
+      !isFinite(width) ||
+      !isFinite(height) ||
+      width <= 0 ||
+      height <= 0
+    ) {
+      return { css: "1 / 1", value: "1" };
+    }
+    return { css: width + " / " + height, value: String(width / height) };
+  }
+
+  function iconRatioStyle(part) {
+    var ratio = iconRatio(part);
+    return (
+      "--icon-ratio: " + ratio.css + "; --icon-ratio-value: " + ratio.value + ";"
     );
   }
 
@@ -186,7 +211,8 @@
         var favorite = state.favorites.has(group.id);
         return (
           '<article class="card" data-group="' + escapeHtml(group.id) + '" tabindex="0" role="button" aria-label="' + escapeHtml(group.name) + '">' +
-          '<div class="card-media' + (iconGroup ? " is-icon" : "") + '">' +
+          '<div class="card-media' + (iconGroup ? " is-icon" : "") + '"' +
+          (iconGroup ? ' style="' + iconRatioStyle(cover) + '"' : "") + '>' +
           '<img src="/api/thumb/' + encodeURIComponent(cover.id) + '" alt="' + escapeHtml(group.name) + '" loading="lazy">' +
           '<span class="card-badge">' + escapeHtml(badgeText(group)) + "</span>" +
           '<button type="button" class="card-favorite' + (favorite ? " is-favorite" : "") +
@@ -212,6 +238,14 @@
 
   function selectPart(part) {
     state.currentPart = part;
+    if (isIconGroup(state.currentGroup)) {
+      var ratio = iconRatio(part);
+      els.detailPreview.style.setProperty("--icon-ratio", ratio.css);
+      els.detailPreview.style.setProperty("--icon-ratio-value", ratio.value);
+    } else {
+      els.detailPreview.style.removeProperty("--icon-ratio");
+      els.detailPreview.style.removeProperty("--icon-ratio-value");
+    }
     els.detailImage.src = "/api/thumb/" + encodeURIComponent(part.id);
     els.detailImage.alt = state.currentGroup.name + " — " + part.label;
     els.detailDownload.href = "/api/download/" + encodeURIComponent(part.id);
@@ -264,7 +298,8 @@
               '" data-part="' + escapeHtml(part.id) +
               '" tabindex="0" role="button" aria-label="' +
               escapeHtml(part.label) + '">' +
-              '<span class="icon-tile-media"><img src="/api/thumb/' +
+              '<span class="icon-tile-media" style="' + iconRatioStyle(part) +
+              '"><img src="/api/thumb/' +
               encodeURIComponent(part.id) + '" alt="' +
               escapeHtml(part.label) + '" loading="lazy"></span>' +
               '<span class="icon-tile-name">' + escapeHtml(part.name) + "</span>" +
