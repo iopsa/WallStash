@@ -1,0 +1,283 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { handleRequest, _clearCaches } from "../src/index.js";
+
+const ENV = {
+  GOOGLE_CLIENT_ID: "test-client-id",
+  GOOGLE_CLIENT_SECRET: "test-client-secret",
+  GOOGLE_REFRESH_TOKEN: "test-refresh-token",
+  ROOT_FOLDER_ID: "rootFolderId123",
+  ADMIN_PASSWORD: "correct horse battery staple",
+};
+const FOLDER = "application/vnd.google-apps.folder";
+const DEPS = { authDelayMs: 0 };
+
+function driveFile(id, name, mimeType, extra = {}) {
+  return {
+    id,
+    name,
+    mimeType,
+    size: "2048",
+    createdTime: "2026-12-01T00:00:00.000Z",
+    modifiedTime: "2026-12-02T00:00:00.000Z",
+    imageMediaMetadata: { width: 1920, height: 1080 },
+    ...extra,
+  };
+}
+
+// Stateful mock Drive: children map + folder creation + resumable sessions.
+function mockDrive(seed = {}) {
+  const children = new Map(
+    Object.entries(seed).map(([k, v]) => [k, [...v]]),
+  );
+  const sessions = [];
+  const created = [];
+  let counter = 0;
+  let listCalls = 0;
+
+  const fetchImpl = async (url, options = {}) => {
+    const u = new URL(String(url));
+    if (u.hostname === "oauth2.googleapis.com") {
+      return Response.json({ access_token: "test-access-token", expires_in: 3600 });
+    }
+    if (u.pathname === "/upload/drive/v3/files") {
+      counter += 1;
+      sessions.push({
+        headers: new Headers(options.headers),
+        body: JSON.parse(options.body),
+        params: u.searchParams,
+      });
+      return new Response(null, {
+        status: 200,
+        headers: { location: `https://upload.example/session/${counter}` },
+      });
+    }
+    if (u.pathname === "/drive/v3/files" && (options.method || "GET") === "POST") {
+      const body = JSON.parse(options.body);
+      counter += 1;
+      const folder = driveFile(`createdFolder${counter}`, body.name, FOLDER);
+      created.push({ ...body, id: folder.id });
+      const parent = body.parents[0];
+      children.set(parent, [...(children.get(parent) || []), folder]);
+      children.set(folder.id, []);
+      return Response.json({ id: folder.id, name: body.name });
+    }
+    if (u.pathname === "/drive/v3/files") {
+      listCalls += 1;
+      const q = u.searchParams.get("q") || "";
+      const parent = q.match(/'([^']+)' in parents/)?.[1];
+      let files = children.get(parent) || [];
+      const nameMatch = q.match(/name = '((?:\\'|[^'])*)'/);
+      if (nameMatch) {
+        const name = nameMatch[1].replace(/\\'/g, "'").replace(/\\\\/g, "\\");
+        files = files.filter((f) => f.name === name && f.mimeType === FOLDER);
+      }
+      return Response.json({ files });
+    }
+    return new Response("unexpected", { status: 500 });
+  };
+
+  return {
+    fetchImpl,
+    sessions,
+    created,
+    children,
+    get listCalls() {
+      return listCalls;
+    },
+  };
+}
+
+function adminReq(path, body, password) {
+  const headers = { "content-type": "application/json" };
+  if (password != null) headers["x-admin-password"] = password;
+  headers.origin = "https://wallstash.example";
+  return new Request(`https://wallstash.example${path}`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body ?? {}),
+  });
+}
+
+const VALID_BODY = {
+  groupName: "Misty Lake",
+  category: "Nature",
+  files: [
+    { slot: "desktop-1", name: "a.jpg", mimeType: "image/jpeg", size: 1000 },
+    { slot: "desktop-2", name: "b.png", mimeType: "image/png", size: 2000 },
+    { slot: "mobile", name: "c.webp", mimeType: "image/webp", size: 500 },
+  ],
+};
+
+test("admin endpoints reject missing and wrong passwords", async () => {
+  _clearCaches();
+  const drive = mockDrive();
+  for (const password of [null, "wrong password"]) {
+    const res = await handleRequest(
+      adminReq("/api/admin/uploads/init", VALID_BODY, password),
+      ENV,
+      { fetch: drive.fetchImpl, ...DEPS },
+    );
+    assert.equal(res.status, 401);
+    assert.deepEqual(await res.json(), { error: "unauthorized" });
+  }
+  assert.equal(drive.created.length, 0);
+  assert.equal(drive.sessions.length, 0);
+});
+
+test("admin endpoints return 503 when ADMIN_PASSWORD is unset", async () => {
+  _clearCaches();
+  const { ADMIN_PASSWORD, ...env } = ENV;
+  const res = await handleRequest(
+    adminReq("/api/admin/uploads/init", VALID_BODY, "anything"),
+    env,
+    { fetch: mockDrive().fetchImpl, ...DEPS },
+  );
+  assert.equal(res.status, 503);
+  assert.deepEqual(await res.json(), { error: "not_configured" });
+});
+
+test("init creates category and group folders and resumable sessions", async () => {
+  _clearCaches();
+  const drive = mockDrive({ rootFolderId123: [] });
+  const res = await handleRequest(
+    adminReq("/api/admin/uploads/init", VALID_BODY, ENV.ADMIN_PASSWORD),
+    ENV,
+    { fetch: drive.fetchImpl, ...DEPS },
+  );
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.group.name, "Misty Lake");
+  assert.equal(data.group.category, "Nature");
+  assert.equal(data.uploads.length, 3);
+  assert.ok(data.uploads.every((u) => u.sessionUrl.startsWith("https://upload.example/")));
+
+  // Category under root, group under category.
+  assert.equal(drive.created.length, 2);
+  assert.equal(drive.created[0].name, "Nature");
+  assert.deepEqual(drive.created[0].parents, ["rootFolderId123"]);
+  assert.equal(drive.created[1].name, "Misty Lake");
+  assert.deepEqual(drive.created[1].parents, [drive.created[0].id]);
+
+  // Session metadata: slot-derived names, group parent, upload headers, Origin.
+  assert.deepEqual(
+    drive.sessions.map((s) => s.body.name),
+    ["desktop-1.jpg", "desktop-2.png", "mobile.webp"],
+  );
+  for (const session of drive.sessions) {
+    assert.deepEqual(session.body.parents, [drive.created[1].id]);
+    assert.equal(session.params.get("uploadType"), "resumable");
+    assert.equal(session.headers.get("origin"), "https://wallstash.example");
+  }
+  assert.equal(drive.sessions[0].headers.get("x-upload-content-type"), "image/jpeg");
+  assert.equal(drive.sessions[0].headers.get("x-upload-content-length"), "1000");
+});
+
+test("init without category puts the group directly under root", async () => {
+  _clearCaches();
+  const drive = mockDrive({ rootFolderId123: [] });
+  const res = await handleRequest(
+    adminReq(
+      "/api/admin/uploads/init",
+      { ...VALID_BODY, category: "" },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    { fetch: drive.fetchImpl, ...DEPS },
+  );
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.group.category, "General");
+  assert.equal(drive.created.length, 1);
+  assert.deepEqual(drive.created[0].parents, ["rootFolderId123"]);
+});
+
+test("init refuses slots that are already filled with 409", async () => {
+  _clearCaches();
+  const drive = mockDrive({
+    rootFolderId123: [driveFile("groupExisting01", "Misty Lake", FOLDER)],
+    groupExisting01: [driveFile("imgExisting0001", "desktop-1.jpg", "image/jpeg")],
+  });
+  const res = await handleRequest(
+    adminReq(
+      "/api/admin/uploads/init",
+      { ...VALID_BODY, category: "" },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    { fetch: drive.fetchImpl, ...DEPS },
+  );
+  assert.equal(res.status, 409);
+  const data = await res.json();
+  assert.equal(data.error, "slot_exists");
+  assert.deepEqual(data.slots, ["desktop-1"]);
+  assert.equal(drive.sessions.length, 0);
+});
+
+test("init validates names, slots, types and sizes", async () => {
+  _clearCaches();
+  const drive = mockDrive({ rootFolderId123: [] });
+  const badBodies = [
+    { ...VALID_BODY, groupName: "a/b" },
+    { ...VALID_BODY, groupName: "  " },
+    { ...VALID_BODY, category: "../etc" },
+    { ...VALID_BODY, files: VALID_BODY.files.slice(0, 2) }, // no mobile
+    {
+      ...VALID_BODY,
+      files: VALID_BODY.files.map((f) =>
+        f.slot === "mobile" ? { ...f, mimeType: "image/gif" } : f,
+      ),
+    },
+    {
+      ...VALID_BODY,
+      files: VALID_BODY.files.map((f) =>
+        f.slot === "desktop-1" ? { ...f, size: 51 * 1024 * 1024 } : f,
+      ),
+    },
+    {
+      ...VALID_BODY,
+      files: [...VALID_BODY.files, { ...VALID_BODY.files[0] }], // duplicate slot
+    },
+  ];
+  for (const body of badBodies) {
+    const res = await handleRequest(
+      adminReq("/api/admin/uploads/init", body, ENV.ADMIN_PASSWORD),
+      ENV,
+      { fetch: drive.fetchImpl, ...DEPS },
+    );
+    assert.equal(res.status, 400, JSON.stringify(body));
+  }
+  assert.equal(drive.sessions.length, 0);
+});
+
+test("complete invalidates the cached index", async () => {
+  _clearCaches();
+  const drive = mockDrive({
+    rootFolderId123: [driveFile("groupLoose00001", "Loose Ends", FOLDER)],
+    groupLoose00001: [driveFile("imgWide00000001", "desktop-1.jpg", "image/jpeg")],
+  });
+  const deps = { fetch: drive.fetchImpl, ...DEPS };
+
+  const first = await handleRequest(
+    new Request("https://wallstash.example/api/wallpapers"),
+    ENV,
+    deps,
+  );
+  assert.equal(first.status, 200);
+  const callsAfterFirst = drive.listCalls;
+
+  // Second read is served from the in-memory index.
+  await handleRequest(new Request("https://wallstash.example/api/wallpapers"), ENV, deps);
+  assert.equal(drive.listCalls, callsAfterFirst);
+
+  const done = await handleRequest(
+    adminReq("/api/admin/uploads/complete", {}, ENV.ADMIN_PASSWORD),
+    ENV,
+    deps,
+  );
+  assert.equal(done.status, 200);
+  assert.deepEqual(await done.json(), { ok: true });
+
+  await handleRequest(new Request("https://wallstash.example/api/wallpapers"), ENV, deps);
+  assert.ok(drive.listCalls > callsAfterFirst);
+});

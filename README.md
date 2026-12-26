@@ -14,8 +14,16 @@ Google Drive — no image files in the repo, no database, no server to run.
   folder tree, proxies thumbnails and downloads with caching. The Drive index
   is cached for about 5 minutes to save API quota.
 - **Google Drive** — image storage. One folder per wallpaper group. Adding a
-  wallpaper means uploading a folder to Drive; the site picks it up on the
-  next index refresh, no redeploy needed.
+  wallpaper means uploading a folder to Drive, or using the password-locked
+  upload API below; the site picks it up on the next index refresh, no
+  redeploy needed.
+
+There is deliberately **no upload UI** on the public site — no button, no
+login form. Uploads go through a small CLI (`scripts/upload.mjs`) that talks
+to an admin API locked by the `ADMIN_PASSWORD` secret. The Worker only
+creates the folders and Drive resumable-upload sessions; file bytes travel
+from the CLI straight to Google and never pass through the Worker, so Worker
+request-size and memory limits do not apply to uploads.
 
 Files in Drive stay private. The Worker holds the OAuth credentials as
 secrets and only serves files that appear in the scanned folder tree.
@@ -52,17 +60,26 @@ landscape becomes the next Desktop part. Non-image files are ignored.
 
 ## Secrets
 
-Set these four Worker secrets. Never commit their values.
+Set these five Worker secrets. Never commit their values.
 
 | Secret | What it is |
 | --- | --- |
 | `GOOGLE_CLIENT_ID` | OAuth client ID for the Drive account |
 | `GOOGLE_CLIENT_SECRET` | OAuth client secret |
-| `GOOGLE_REFRESH_TOKEN` | Refresh token with Drive read access |
+| `GOOGLE_REFRESH_TOKEN` | Refresh token with Drive **write** access (see below) |
 | `ROOT_FOLDER_ID` | ID of the root Drive folder shown above |
+| `ADMIN_PASSWORD` | Password for the upload API (choose your own) |
 
-Until all four are set, `/api/wallpapers` returns
-`503 {"error":"not_configured"}` and the site shows a short notice.
+Until the four Google secrets are set, `/api/wallpapers` returns
+`503 {"error":"not_configured"}` and the site shows a short notice. Until
+`ADMIN_PASSWORD` is set, the admin API returns the same `503`.
+
+The refresh token now needs write access so the Worker can create folders
+and upload sessions. Use the scope
+`https://www.googleapis.com/auth/drive`. The narrower `drive.file` scope
+only works if the app itself created the root folder; for an existing root
+folder, use the full `drive` scope. If your current token was issued with a
+read-only scope, re-issue it with the write scope and update the secret.
 
 ## Deploy (Workers Builds)
 
@@ -71,7 +88,7 @@ Until all four are set, `/api/wallpapers` returns
 2. Worker name: `wallstash`. Build command: leave empty.
    Deploy command: `npx wrangler deploy`.
 3. After the first deploy, open the Worker → **Settings → Variables and
-   Secrets** and add the four secrets from the table above.
+   Secrets** and add the five secrets from the table above.
 4. Optionally attach a custom domain under **Settings → Domains & Routes**.
 
 Pushing to `main` redeploys automatically.
@@ -80,13 +97,39 @@ Pushing to `main` redeploys automatically.
 
 ```sh
 npm install
-cp .dev.vars.example .dev.vars   # fill in the four values locally
+cp .dev.vars.example .dev.vars   # fill in the five values locally
 npm run dev
 npm test
 ```
 
 `.dev.vars` is git-ignored. Without it the site still loads and the API
 reports `not_configured`.
+
+## Uploading
+
+Uploads are CLI-only. The password comes from the environment, never from a
+command-line argument:
+
+```sh
+WALLSTASH_ADMIN_PASSWORD='your-admin-password' node scripts/upload.mjs \
+  --url https://wallstash.example.workers.dev \
+  --group "Misty Lake" --category Nature \
+  --desktop-1 desktop-1.jpg \
+  --desktop-2 desktop-2.jpg \
+  --desktop-3 desktop-3.jpg \
+  --mobile mobile.jpg
+```
+
+- `--category` and `--desktop-3` are optional; Desktop Part 1, Desktop
+  Part 2 and Mobile are required (2–3 desktop parts + 1 mobile per group).
+- JPEG, PNG, WebP and AVIF up to 50 MB per file.
+- The CLI asks the Worker to create the category/group folders and a Drive
+  resumable-upload session per file, then uploads each file directly to
+  Google in 8 MiB chunks with progress and limited retries, and finally
+  tells the Worker to refresh its index.
+- If a slot (`desktop-1`, …) is already filled in that group, the API
+  refuses with `409 slot_exists` instead of overwriting. Uploading straight
+  to Drive by hand still works too.
 
 ## API
 
@@ -96,3 +139,5 @@ reports `not_configured`.
 | `GET /api/wallpapers` | Groups with categories and parts |
 | `GET /api/thumb/<fileId>` | Cached thumbnail for an indexed file |
 | `GET /api/download/<fileId>` | Original file as an attachment |
+| `POST /api/admin/uploads/init` | Admin only (`X-Admin-Password` header): create folders + Drive upload sessions |
+| `POST /api/admin/uploads/complete` | Admin only: refresh the cached index after uploading |

@@ -2,7 +2,17 @@
 // one Google Drive folder tree. Drive credentials live only in Worker secrets.
 
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
+const DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+const UPLOAD_SLOTS = ["desktop-1", "desktop-2", "desktop-3", "mobile"];
+const REQUIRED_SLOTS = ["desktop-1", "desktop-2", "mobile"];
+const MIME_EXTENSIONS = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/avif": "avif",
+};
 const FOLDER_MIME = "application/vnd.google-apps.folder";
 const INDEX_TTL_MS = 5 * 60 * 1000;
 const MAX_DEPTH = 3;
@@ -326,6 +336,218 @@ async function serveDownload(fileId, env, fetchImpl, headOnly) {
   return new Response(upstream.body, { status: 200, headers });
 }
 
+// --- Admin upload API -------------------------------------------------------
+// There is deliberately no upload UI. Uploads go through this password-locked
+// API (see scripts/upload.mjs): the Worker only creates folders and Drive
+// resumable-upload sessions; file bytes travel from the client straight to
+// Google, never through the Worker.
+
+async function sha256Hex(value) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(value),
+  );
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function timingSafeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+// Returns null when authorized, or an error Response.
+async function checkAdmin(request, env, deps) {
+  const expected = env?.ADMIN_PASSWORD;
+  if (typeof expected !== "string" || expected.length === 0) {
+    return json({ error: "not_configured" }, 503);
+  }
+  const provided = request.headers.get("x-admin-password") || "";
+  const [providedHash, expectedHash] = await Promise.all([
+    sha256Hex(provided),
+    sha256Hex(expected),
+  ]);
+  if (!provided || !timingSafeEqual(providedHash, expectedHash)) {
+    const delayMs = deps.authDelayMs ?? 250;
+    if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+    return json({ error: "unauthorized" }, 401);
+  }
+  return null;
+}
+
+function cleanName(value, maxLength) {
+  if (typeof value !== "string") return null;
+  const name = value.trim().replace(/\s+/g, " ");
+  if (!name || name.length > maxLength) return null;
+  if (name === "." || name === ".." || name.startsWith(".")) return null;
+  // Path separators, Drive/query metacharacters and control chars are refused.
+  if (/[/\\:*?"<>|\u0000-\u001f\u007f]/.test(name)) return null;
+  return name;
+}
+
+function validateUploadInit(body) {
+  if (!body || typeof body !== "object") return { error: "invalid body" };
+  const groupName = cleanName(body.groupName, 80);
+  if (!groupName) return { error: "invalid groupName" };
+  let category = null;
+  if (body.category != null && String(body.category).trim() !== "") {
+    category = cleanName(body.category, 50);
+    if (!category) return { error: "invalid category" };
+  }
+  if (!Array.isArray(body.files) || body.files.length < 3 || body.files.length > 4) {
+    return { error: "files must contain 3 or 4 entries" };
+  }
+  const seen = new Set();
+  const files = [];
+  for (const entry of body.files) {
+    if (!entry || typeof entry !== "object") return { error: "invalid file entry" };
+    const { slot, mimeType, size } = entry;
+    if (!UPLOAD_SLOTS.includes(slot) || seen.has(slot)) {
+      return { error: `invalid or duplicate slot: ${slot}` };
+    }
+    seen.add(slot);
+    if (!MIME_EXTENSIONS[mimeType]) return { error: `unsupported type for ${slot}` };
+    if (!Number.isInteger(size) || size <= 0 || size > MAX_UPLOAD_BYTES) {
+      return { error: `invalid size for ${slot}` };
+    }
+    files.push({ slot, mimeType, size });
+  }
+  for (const slot of REQUIRED_SLOTS) {
+    if (!seen.has(slot)) return { error: `missing required slot: ${slot}` };
+  }
+  return { groupName, category, files };
+}
+
+function escapeQueryValue(value) {
+  return value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+}
+
+async function findFolder(parentId, name, token, fetchImpl) {
+  const params = new URLSearchParams({
+    q:
+      `'${parentId}' in parents and name = '${escapeQueryValue(name)}' ` +
+      `and mimeType = '${FOLDER_MIME}' and trashed = false`,
+    pageSize: "10",
+    fields: "files(id,name)",
+    supportsAllDrives: "true",
+    includeItemsFromAllDrives: "true",
+  });
+  const res = await fetchImpl(`${DRIVE_API}/files?${params}`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) throw new Error("drive folder lookup failed");
+  const data = await res.json();
+  return data.files?.[0] || null;
+}
+
+async function createFolder(parentId, name, token, fetchImpl) {
+  const res = await fetchImpl(`${DRIVE_API}/files?supportsAllDrives=true`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ name, mimeType: FOLDER_MIME, parents: [parentId] }),
+  });
+  if (!res.ok) throw new Error("drive folder create failed");
+  const data = await res.json();
+  if (!data.id) throw new Error("drive folder create missing id");
+  return data;
+}
+
+async function ensureFolder(parentId, name, token, fetchImpl) {
+  return (
+    (await findFolder(parentId, name, token, fetchImpl)) ||
+    createFolder(parentId, name, token, fetchImpl)
+  );
+}
+
+async function createUploadSession(file, groupFolderId, origin, token, fetchImpl) {
+  const name = `${file.slot}.${MIME_EXTENSIONS[file.mimeType]}`;
+  const headers = {
+    authorization: `Bearer ${token}`,
+    "content-type": "application/json; charset=UTF-8",
+    "x-upload-content-type": file.mimeType,
+    "x-upload-content-length": String(file.size),
+  };
+  if (origin) headers.origin = origin;
+  const res = await fetchImpl(
+    `${DRIVE_UPLOAD_API}/files?uploadType=resumable&supportsAllDrives=true`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name, parents: [groupFolderId] }),
+    },
+  );
+  const sessionUrl = res.headers.get("location");
+  if (!res.ok || !sessionUrl) throw new Error("drive upload session failed");
+  return { slot: file.slot, name, sessionUrl };
+}
+
+async function handleUploadInit(request, env, fetchImpl) {
+  const length = Number(request.headers.get("content-length")) || 0;
+  if (length > 64 * 1024) return json({ error: "invalid_request" }, 413);
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "invalid_request", message: "invalid JSON" }, 400);
+  }
+  const validated = validateUploadInit(body);
+  if (validated.error) {
+    return json({ error: "invalid_request", message: validated.error }, 400);
+  }
+  const { groupName, category, files } = validated;
+
+  const token = await getAccessToken(env, fetchImpl);
+  let parentId = env.ROOT_FOLDER_ID;
+  if (category) {
+    parentId = (await ensureFolder(parentId, category, token, fetchImpl)).id;
+  }
+  const group = await ensureFolder(parentId, groupName, token, fetchImpl);
+
+  // Refuse to overwrite a slot that is already filled in this group.
+  const children = await listChildren(group.id, token, fetchImpl);
+  const images = children.filter(
+    (f) => typeof f.mimeType === "string" && f.mimeType.startsWith("image/"),
+  );
+  const occupied = new Set(
+    classifyParts(images).map((p) =>
+      p.kind === "mobile" ? "mobile" : `desktop-${p.index}`,
+    ),
+  );
+  const conflicts = files.map((f) => f.slot).filter((slot) => occupied.has(slot));
+  if (conflicts.length > 0) {
+    return json({ error: "slot_exists", slots: conflicts }, 409);
+  }
+
+  const origin = request.headers.get("origin") || "";
+  const uploads = [];
+  for (const file of files) {
+    uploads.push(await createUploadSession(file, group.id, origin, token, fetchImpl));
+  }
+  return json({
+    group: { name: groupName, category: category || "General", folderId: group.id },
+    uploads,
+  });
+}
+
+async function handleUploadComplete(request) {
+  indexCache = null;
+  try {
+    const cache = globalThis.caches?.default;
+    if (cache) {
+      await cache.delete(new Request(new URL("/api/wallpapers", request.url)));
+    }
+  } catch {
+    // Cache API is best-effort; the in-memory index is already cleared.
+  }
+  return json({ ok: true });
+}
+
 export async function handleRequest(request, env, deps = {}) {
   const fetchImpl = deps.fetch || globalThis.fetch;
   const url = new URL(request.url);
@@ -336,6 +558,29 @@ export async function handleRequest(request, env, deps = {}) {
       return withSecurityHeaders(await env.ASSETS.fetch(request));
     }
     return json({ error: "not_found" }, 404);
+  }
+
+  if (pathname.startsWith("/api/admin/")) {
+    if (
+      pathname !== "/api/admin/uploads/init" &&
+      pathname !== "/api/admin/uploads/complete"
+    ) {
+      return json({ error: "not_found" }, 404);
+    }
+    if (request.method !== "POST") {
+      return json({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    }
+    try {
+      const authError = await checkAdmin(request, env, deps);
+      if (authError) return authError;
+      if (!isConfigured(env)) return json({ error: "not_configured" }, 503);
+      if (pathname === "/api/admin/uploads/init") {
+        return await handleUploadInit(request, env, fetchImpl);
+      }
+      return await handleUploadComplete(request);
+    } catch {
+      return json({ error: "drive_unavailable" }, 502);
+    }
   }
 
   if (request.method !== "GET" && request.method !== "HEAD") {
