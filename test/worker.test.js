@@ -48,7 +48,7 @@ const TREE = {
   ],
 };
 
-function mockFetch(calls = []) {
+function mockFetch(calls = [], tree = TREE) {
   return async (url, options = {}) => {
     const u = new URL(String(url));
     calls.push(u.toString());
@@ -58,7 +58,7 @@ function mockFetch(calls = []) {
     if (u.pathname === "/drive/v3/files") {
       const q = u.searchParams.get("q") || "";
       const parent = q.match(/'([^']+)' in parents/)?.[1];
-      return Response.json({ files: TREE[parent] || [] });
+      return Response.json({ files: tree[parent] || [] });
     }
     const media = u.pathname.match(/^\/drive\/v3\/files\/([^/]+)$/);
     if (media && u.searchParams.get("alt") === "media") {
@@ -107,6 +107,89 @@ test("scan builds groups with categories and classified parts", async () => {
   assert.deepEqual(
     loose.parts.map((p) => p.label),
     ["Desktop Part 1", "Mobile"],
+  );
+});
+
+test("scan classifies free-form names by appProperties slot", async () => {
+  _clearCaches();
+  const tree = {
+    rootFolderId123: [file("categorySpace01", "Space", FOLDER)],
+    categorySpace01: [file("groupSaturn0001", "Saturn Kronos", FOLDER)],
+    groupSaturn0001: [
+      // Deliberately shuffled; slots come from appProperties, not names.
+      file("imgSaturnRight1", "Sol - Saturn Right.jpg", "image/jpeg", {
+        appProperties: { wallstashSlot: "desktop-3" },
+      }),
+      file("imgSaturnMobile", "Sol - Saturn Mobile.jpg", "image/jpeg", {
+        appProperties: { wallstashSlot: "mobile" },
+        imageMediaMetadata: { width: 921, height: 2048 },
+      }),
+      file("imgSaturnLeft01", "Sol - Saturn Left.jpg", "image/jpeg", {
+        appProperties: { wallstashSlot: "desktop-1" },
+      }),
+      file("imgSaturnCenter", "Sol - Saturn Center.jpg", "image/jpeg", {
+        appProperties: { wallstashSlot: "desktop-2" },
+      }),
+    ],
+  };
+  const calls = [];
+  const res = await handleRequest(req("/api/wallpapers"), ENV, {
+    fetch: mockFetch(calls, tree),
+  });
+  assert.equal(res.status, 200);
+  const { groups } = await res.json();
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].category, "Space");
+  assert.deepEqual(
+    groups[0].parts.map((p) => [p.label, p.name]),
+    [
+      ["Desktop Part 1", "Sol - Saturn Left.jpg"],
+      ["Desktop Part 2", "Sol - Saturn Center.jpg"],
+      ["Desktop Part 3", "Sol - Saturn Right.jpg"],
+      ["Mobile", "Sol - Saturn Mobile.jpg"],
+    ],
+  );
+  // The scan must ask Drive for appProperties.
+  assert.ok(calls.some((c) => decodeURIComponent(c).includes("appProperties")));
+
+  // Download keeps the free-form name.
+  const dl = await handleRequest(req("/api/download/imgSaturnLeft01"), ENV, {
+    fetch: mockFetch([], tree),
+  });
+  assert.equal(dl.status, 200);
+  assert.match(
+    dl.headers.get("content-disposition"),
+    /Sol - Saturn Left\.jpg/,
+  );
+});
+
+test("scan ignores invalid appProperties slots and falls back", async () => {
+  _clearCaches();
+  const tree = {
+    rootFolderId123: [file("groupOdd0000001", "Odd Ones", FOLDER)],
+    groupOdd0000001: [
+      file("imgOddWide00001", "whatever.jpg", "image/jpeg", {
+        appProperties: { wallstashSlot: "desktop-9" },
+      }),
+      file("imgOddTall00001", "tall.jpg", "image/jpeg", {
+        appProperties: { wallstashSlot: "bogus" },
+        imageMediaMetadata: { width: 1080, height: 1920 },
+      }),
+      file("imgOddLegacy001", "desktop-2.jpg", "image/jpeg"),
+    ],
+  };
+  const res = await handleRequest(req("/api/wallpapers"), ENV, {
+    fetch: mockFetch([], tree),
+  });
+  assert.equal(res.status, 200);
+  const { groups } = await res.json();
+  assert.deepEqual(
+    groups[0].parts.map((p) => [p.label, p.name]),
+    [
+      ["Desktop Part 1", "whatever.jpg"],
+      ["Desktop Part 2", "desktop-2.jpg"],
+      ["Mobile", "tall.jpg"],
+    ],
   );
 });
 

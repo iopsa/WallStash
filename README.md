@@ -35,28 +35,35 @@ root, or one level deeper inside a category folder:
 
 ```
 WallStash/                  <- ROOT_FOLDER_ID
-  Nature/                   <- category
-    Misty Lake/             <- group
-      desktop-1.jpg
-      desktop-2.jpg
-      desktop-3.jpg
-      mobile.jpg
+  Space/                    <- category
+    Saturn Kronos/          <- group
+      Sol - Saturn Left.jpg
+      Sol - Saturn Center.jpg
+      Sol - Saturn Right.jpg
+      Sol - Saturn Mobile.jpg
   Loose Ends/               <- group, category "General"
     desktop-1.jpg
     desktop-2.jpg
     mobile.jpg
 ```
 
-File naming inside a group folder:
+File names are free-form — `<Theme> - <Subject> <Position>.jpg` is the house
+style — and are preserved in Drive and on download. Uploads through the CLI
+record which slot each file fills (Desktop Part 1–3, Mobile) in the Drive
+file's `appProperties` (`wallstashSlot`), so classification never depends on
+the name.
+
+Files uploaded to Drive by hand have no slot property, so they fall back to
+their name, then to orientation:
 
 | Name | Shown as |
 | --- | --- |
 | `desktop-1`, `desktop-2`, `desktop-3` (or `part-1` … `part-3`) | Desktop Part 1–3 |
 | `mobile` (or `phone`) | Mobile |
+| anything else | portrait → Mobile, landscape → next Desktop part |
 
-Any image extension works (`.jpg`, `.png`, `.webp`, …). Files that do not
-match a name above fall back to orientation: portrait becomes Mobile,
-landscape becomes the next Desktop part. Non-image files are ignored.
+Any image extension works (`.jpg`, `.png`, `.webp`, …). Non-image files are
+ignored.
 
 ## Secrets
 
@@ -113,16 +120,18 @@ command-line argument:
 ```sh
 WALLSTASH_ADMIN_PASSWORD='your-admin-password' node scripts/upload.mjs \
   --url https://wallstash.example.workers.dev \
-  --group "Misty Lake" --category Nature \
-  --desktop-1 desktop-1.jpg \
-  --desktop-2 desktop-2.jpg \
-  --desktop-3 desktop-3.jpg \
-  --mobile mobile.jpg
+  --group "Saturn Kronos" --category Space \
+  --desktop-1 "Sol - Saturn Left.jpg" \
+  --desktop-2 "Sol - Saturn Center.jpg" \
+  --desktop-3 "Sol - Saturn Right.jpg" \
+  --mobile "Sol - Saturn Mobile.jpg"
 ```
 
 - `--category` and `--desktop-3` are optional; Desktop Part 1, Desktop
   Part 2 and Mobile are required (2–3 desktop parts + 1 mobile per group).
-- JPEG, PNG, WebP and AVIF up to 50 MB per file.
+- JPEG, PNG, WebP and AVIF up to 50 MB per file. The local file's name is
+  kept as-is in Drive and on download (basename only; the extension must
+  match the image type).
 - The CLI asks the Worker to create the category/group folders and a Drive
   resumable-upload session per file, then uploads each file directly to
   Google in 8 MiB chunks with progress and limited retries, and finally

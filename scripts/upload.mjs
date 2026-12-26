@@ -9,9 +9,14 @@
 // Example:
 //   WALLSTASH_ADMIN_PASSWORD='…' node scripts/upload.mjs \
 //     --url https://wallstash.example.workers.dev \
-//     --group "Misty Lake" --category Nature \
-//     --desktop-1 d1.jpg --desktop-2 d2.jpg --desktop-3 d3.jpg \
-//     --mobile mobile.jpg
+//     --group "Saturn Kronos" --category Space \
+//     --desktop-1 "Sol - Saturn Left.jpg" \
+//     --desktop-2 "Sol - Saturn Center.jpg" \
+//     --desktop-3 "Sol - Saturn Right.jpg" \
+//     --mobile "Sol - Saturn Mobile.jpg"
+//
+// Local file names are preserved in Drive and on download; the slot is
+// recorded separately by the Worker.
 
 import { open, stat } from "node:fs/promises";
 import { basename, extname } from "node:path";

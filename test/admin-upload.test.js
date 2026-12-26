@@ -159,10 +159,23 @@ test("init creates category and group folders and resumable sessions", async () 
   assert.equal(drive.created[1].name, "Misty Lake");
   assert.deepEqual(drive.created[1].parents, [drive.created[0].id]);
 
-  // Session metadata: slot-derived names, group parent, upload headers, Origin.
+  // Session metadata: original names preserved, slot in appProperties,
+  // group parent, upload headers, Origin.
   assert.deepEqual(
     drive.sessions.map((s) => s.body.name),
-    ["desktop-1.jpg", "desktop-2.png", "mobile.webp"],
+    ["a.jpg", "b.png", "c.webp"],
+  );
+  assert.deepEqual(
+    drive.sessions.map((s) => s.body.appProperties),
+    [
+      { wallstashSlot: "desktop-1" },
+      { wallstashSlot: "desktop-2" },
+      { wallstashSlot: "mobile" },
+    ],
+  );
+  assert.deepEqual(
+    data.uploads.map((u) => u.name),
+    ["a.jpg", "b.png", "c.webp"],
   );
   for (const session of drive.sessions) {
     assert.deepEqual(session.body.parents, [drive.created[1].id]);
@@ -171,6 +184,40 @@ test("init creates category and group folders and resumable sessions", async () 
   }
   assert.equal(drive.sessions[0].headers.get("x-upload-content-type"), "image/jpeg");
   assert.equal(drive.sessions[0].headers.get("x-upload-content-length"), "1000");
+});
+
+test("init preserves free-form names like Sol - Saturn Left.jpg", async () => {
+  _clearCaches();
+  const drive = mockDrive({ rootFolderId123: [] });
+  const body = {
+    groupName: "Saturn Kronos",
+    category: "Space",
+    files: [
+      { slot: "desktop-1", name: "Sol - Saturn Left.jpg", mimeType: "image/jpeg", size: 1000 },
+      { slot: "desktop-2", name: "Sol - Saturn Center.jpg", mimeType: "image/jpeg", size: 1000 },
+      { slot: "desktop-3", name: "Sol - Saturn Right.jpeg", mimeType: "image/jpeg", size: 1000 },
+      { slot: "mobile", name: "Sol - Saturn Mobile.jpg", mimeType: "image/jpeg", size: 1000 },
+    ],
+  };
+  const res = await handleRequest(
+    adminReq("/api/admin/uploads/init", body, ENV.ADMIN_PASSWORD),
+    ENV,
+    { fetch: drive.fetchImpl, ...DEPS },
+  );
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.deepEqual(
+    data.uploads.map((u) => [u.slot, u.name]),
+    body.files.map((f) => [f.slot, f.name]),
+  );
+  assert.deepEqual(
+    drive.sessions.map((s) => s.body.name),
+    body.files.map((f) => f.name),
+  );
+  assert.deepEqual(
+    drive.sessions.map((s) => s.body.appProperties.wallstashSlot),
+    ["desktop-1", "desktop-2", "desktop-3", "mobile"],
+  );
 });
 
 test("init without category puts the group directly under root", async () => {
@@ -214,6 +261,32 @@ test("init refuses slots that are already filled with 409", async () => {
   assert.equal(drive.sessions.length, 0);
 });
 
+test("init refuses a slot filled via appProperties under a free-form name", async () => {
+  _clearCaches();
+  const drive = mockDrive({
+    rootFolderId123: [driveFile("groupExisting01", "Saturn Kronos", FOLDER)],
+    groupExisting01: [
+      driveFile("imgExisting0001", "Sol - Saturn Left.jpg", "image/jpeg", {
+        appProperties: { wallstashSlot: "desktop-1" },
+      }),
+    ],
+  });
+  const res = await handleRequest(
+    adminReq(
+      "/api/admin/uploads/init",
+      { ...VALID_BODY, groupName: "Saturn Kronos", category: "" },
+      ENV.ADMIN_PASSWORD,
+    ),
+    ENV,
+    { fetch: drive.fetchImpl, ...DEPS },
+  );
+  assert.equal(res.status, 409);
+  const data = await res.json();
+  assert.equal(data.error, "slot_exists");
+  assert.deepEqual(data.slots, ["desktop-1"]);
+  assert.equal(drive.sessions.length, 0);
+});
+
 test("init validates names, slots, types and sizes", async () => {
   _clearCaches();
   const drive = mockDrive({ rootFolderId123: [] });
@@ -237,6 +310,29 @@ test("init validates names, slots, types and sizes", async () => {
     {
       ...VALID_BODY,
       files: [...VALID_BODY.files, { ...VALID_BODY.files[0] }], // duplicate slot
+    },
+    // File names: path traversal, separators, control chars, extension
+    // mismatch, overlong, missing, and duplicates are all refused.
+    ...[
+      "../evil.jpg",
+      "a/b.jpg",
+      "a\\b.jpg",
+      "bad\u0001name.jpg",
+      "wrong.png",
+      `${"x".repeat(130)}.jpg`,
+      "",
+      undefined,
+    ].map((name) => ({
+      ...VALID_BODY,
+      files: VALID_BODY.files.map((f) =>
+        f.slot === "desktop-1" ? { ...f, name } : f,
+      ),
+    })),
+    {
+      ...VALID_BODY,
+      files: VALID_BODY.files.map((f) =>
+        f.slot === "desktop-2" ? { ...f, name: "A.JPG" } : f,
+      ),
     },
   ];
   for (const body of badBodies) {

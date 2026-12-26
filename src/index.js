@@ -8,11 +8,12 @@ const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const UPLOAD_SLOTS = ["desktop-1", "desktop-2", "desktop-3", "mobile"];
 const REQUIRED_SLOTS = ["desktop-1", "desktop-2", "mobile"];
 const MIME_EXTENSIONS = {
-  "image/jpeg": "jpg",
-  "image/png": "png",
-  "image/webp": "webp",
-  "image/avif": "avif",
+  "image/jpeg": ["jpg", "jpeg"],
+  "image/png": ["png"],
+  "image/webp": ["webp"],
+  "image/avif": ["avif"],
 };
+const SLOT_PROPERTY = "wallstashSlot";
 const FOLDER_MIME = "application/vnd.google-apps.folder";
 const INDEX_TTL_MS = 5 * 60 * 1000;
 const MAX_DEPTH = 3;
@@ -102,7 +103,7 @@ async function listChildren(folderId, token, fetchImpl) {
       q: `'${folderId}' in parents and trashed = false`,
       pageSize: "1000",
       fields:
-        "nextPageToken,files(id,name,mimeType,size,createdTime,modifiedTime,parents,thumbnailLink,imageMediaMetadata)",
+        "nextPageToken,files(id,name,mimeType,size,createdTime,modifiedTime,parents,thumbnailLink,imageMediaMetadata,appProperties)",
       supportsAllDrives: "true",
       includeItemsFromAllDrives: "true",
       orderBy: "name",
@@ -132,6 +133,21 @@ export function classifyParts(images) {
   const pending = [];
 
   for (const file of sorted) {
+    // Files uploaded through the admin API carry their slot in Drive
+    // appProperties, so their display name can stay free-form
+    // (e.g. "Sol - Saturn Left.jpg"). An unknown value is ignored and the
+    // legacy name/orientation fallbacks below take over.
+    const slot = file.appProperties?.[SLOT_PROPERTY];
+    if (UPLOAD_SLOTS.includes(slot)) {
+      if (slot === "mobile") {
+        parts.push({ file, kind: "mobile", index: 1 });
+      } else {
+        const index = Number(slot.slice("desktop-".length));
+        usedDesktop.add(index);
+        parts.push({ file, kind: "desktop", index });
+      }
+      continue;
+    }
     const base = baseName(file.name);
     if (/(^|[-_\s])(mobile|phone)([-_\s]|$)/.test(base) || base.includes("mobile")) {
       parts.push({ file, kind: "mobile", index: 1 });
@@ -388,6 +404,23 @@ function cleanName(value, maxLength) {
   return name;
 }
 
+// The original file name is preserved in Drive and on download, so it is
+// validated strictly: basename only (no path separators), no control or
+// filesystem-hostile characters, bounded length, and an extension that
+// matches the declared MIME type.
+function cleanFileName(value, mimeType) {
+  if (typeof value !== "string") return null;
+  const name = value.trim().replace(/\s+/g, " ");
+  if (!name || name.length > 120) return null;
+  if (name.startsWith(".")) return null;
+  if (/[/\\:*?"<>|\u0000-\u001f\u007f]/.test(name)) return null;
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0) return null;
+  const extension = name.slice(dot + 1).toLowerCase();
+  if (!MIME_EXTENSIONS[mimeType]?.includes(extension)) return null;
+  return name;
+}
+
 function validateUploadInit(body) {
   if (!body || typeof body !== "object") return { error: "invalid body" };
   const groupName = cleanName(body.groupName, 80);
@@ -401,19 +434,26 @@ function validateUploadInit(body) {
     return { error: "files must contain 3 or 4 entries" };
   }
   const seen = new Set();
+  const seenNames = new Set();
   const files = [];
   for (const entry of body.files) {
     if (!entry || typeof entry !== "object") return { error: "invalid file entry" };
-    const { slot, mimeType, size } = entry;
+    const { slot, name, mimeType, size } = entry;
     if (!UPLOAD_SLOTS.includes(slot) || seen.has(slot)) {
       return { error: `invalid or duplicate slot: ${slot}` };
     }
     seen.add(slot);
     if (!MIME_EXTENSIONS[mimeType]) return { error: `unsupported type for ${slot}` };
+    const fileName = cleanFileName(name, mimeType);
+    if (!fileName) return { error: `invalid file name for ${slot}` };
+    if (seenNames.has(fileName.toLowerCase())) {
+      return { error: `duplicate file name: ${fileName}` };
+    }
+    seenNames.add(fileName.toLowerCase());
     if (!Number.isInteger(size) || size <= 0 || size > MAX_UPLOAD_BYTES) {
       return { error: `invalid size for ${slot}` };
     }
-    files.push({ slot, mimeType, size });
+    files.push({ slot, name: fileName, mimeType, size });
   }
   for (const slot of REQUIRED_SLOTS) {
     if (!seen.has(slot)) return { error: `missing required slot: ${slot}` };
@@ -466,7 +506,7 @@ async function ensureFolder(parentId, name, token, fetchImpl) {
 }
 
 async function createUploadSession(file, groupFolderId, origin, token, fetchImpl) {
-  const name = `${file.slot}.${MIME_EXTENSIONS[file.mimeType]}`;
+  const name = file.name;
   const headers = {
     authorization: `Bearer ${token}`,
     "content-type": "application/json; charset=UTF-8",
@@ -479,7 +519,13 @@ async function createUploadSession(file, groupFolderId, origin, token, fetchImpl
     {
       method: "POST",
       headers,
-      body: JSON.stringify({ name, parents: [groupFolderId] }),
+      // The slot travels in appProperties so classification never depends
+      // on the (free-form) file name.
+      body: JSON.stringify({
+        name,
+        parents: [groupFolderId],
+        appProperties: { [SLOT_PROPERTY]: file.slot },
+      }),
     },
   );
   const sessionUrl = res.headers.get("location");
